@@ -75,6 +75,11 @@ public: \
 		if (func_) \
 			func_(obj_); \
 	} \
+	/* The adapter owns obj_: duplicate copies would run the destroy callback twice. */ \
+	ADAPTER(const ADAPTER&) = delete; \
+	ADAPTER& operator=(const ADAPTER&) = delete; \
+	ADAPTER(ADAPTER&&) = delete; \
+	ADAPTER& operator=(ADAPTER&&) = delete; \
 private: \
 	SRC* obj_; \
 	std::function<mgpf_destroy_func_t> func_;

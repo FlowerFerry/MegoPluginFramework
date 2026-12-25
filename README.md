@@ -175,6 +175,11 @@ struct demo_helper
 The host connects to objects through `object_adapter<Adapter, Object>`; the
 adapter's `app_type()` must match the string passed at registration.
 
+The adapter uniquely owns the adapted object: `MGPF_ADAPTERCLASS_MEMBER` deletes
+its copy and move operations, because duplicating an adapter would invoke the
+object's `destroy_func` more than once. Share ownership of the adapter through a
+pointer or `std::shared_ptr` instead of copying the adapter itself.
+
 ### app_type rules
 
 `app_type` is a byte string plus an explicit length:
