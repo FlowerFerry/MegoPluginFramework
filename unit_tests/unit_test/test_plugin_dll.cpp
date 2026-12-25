@@ -96,6 +96,23 @@ MemeInteger_t mgpf_init(const mgpf_init_params_t* _params, mmint_t _stsize,
         if (ec) return ec;
     }
 
+    // Test hook: report through the manager log callback after the objects are
+    // registered but before init returns, so the host can observe (and re-enter
+    // the manager during) the mid-initialization window. With
+    // MGPF_TEST_INIT_FAIL_LATE=1 the init then fails.
+    const char* init_hook = std::getenv("MGPF_TEST_INIT_HOOK");
+    if (init_hook && std::strcmp(init_hook, "1") == 0 &&
+        _params && _params->manage_services && _params->manage_services->log_func) {
+        const char hook_msg[] = "mgpf-test-init-hook";
+        _params->manage_services->log_func(_params->manage_services->manage,
+            mgpf_loglvl_info, (const MemeByte_t*)hook_msg,
+            (mmint_t)(sizeof(hook_msg) - 1));
+
+        const char* late_fail = std::getenv("MGPF_TEST_INIT_FAIL_LATE");
+        if (late_fail && std::strcmp(late_fail, "1") == 0)
+            return -77;
+    }
+
     *_out = plugin_exit;
     return 0;
 }

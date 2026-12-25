@@ -416,11 +416,17 @@ namespace internal {
 		inline void __set_plugin_status_locked(const mm::string_view& _plugin_id,
 			plugin_status_t _status);
 
-		//! @brief Roll back every trace of a plugin whose initialization
-		//!        failed. Runs its exit callback (when already captured) but
-		//!        never fires uninstall notifications: the plugin never
-		//!        reached loaded, so its objects were never published.
-		inline void __abort_plugin(const mm::string_view& _plugin_id);
+		//! @brief Roll back the bookkeeping of a failed initialization. Runs
+		//!        its exit callback (when already captured) but never fires
+		//!        uninstall notifications: the plugin never reached loaded, so
+		//!        its objects were never published.
+		//!        With _restore_paused (resume failure) the plugin parameters
+		//!        return to the paused state with the pre-attempt object
+		//!        snapshot and the loading path kept; otherwise the whole
+		//!        registration is dropped.
+		inline void __abort_plugin(const mm::string_view& _plugin_id,
+			bool _restore_paused,
+			const plugin_parameter::objects_t& _restore_objects);
 
 		//! @brief Notify the uninstall callbacks of every object parameter and
 		//!        drop those parameters. mtx_ is not held across callbacks.
@@ -429,10 +435,13 @@ namespace internal {
 
 		//! @brief Run the plugin initialization protocol for a plugin whose
 		//!        parameter entry is already in the loading state.
+		//!        _restore_paused selects resume-failure rollback: the paused
+		//!        registration (path plus the pre-attempt object parameters)
+		//!        is kept so a later resume() can retry.
 		//! @pre mtx_ is not held; the caller owns the loading state so no other
 		//!      lifecycle operation can enter for this plugin.
 		inline errno_t __initialize_plugin(const mm::string& _plugin_id,
-			mgpf_init_func_ptr _func);
+			mgpf_init_func_ptr _func, bool _restore_paused);
 
 		//! @brief Tear down one instance: run its exit callback, drop its
 		//!        objects and the instance itself, then publish the final
@@ -534,16 +543,27 @@ namespace internal {
 			pp->id_ = _plugin_id;
 			plugin_params_.emplace(_plugin_id.to_large(), pp);
 		}
-		return __initialize_plugin(_plugin_id, _func);
+		return __initialize_plugin(_plugin_id, _func, false);
 	}
 
-	inline manager::errno_t manager::__initialize_plugin(const mm::string & _plugin_id, mgpf_init_func_ptr _func)
+	inline manager::errno_t manager::__initialize_plugin(const mm::string & _plugin_id,
+		mgpf_init_func_ptr _func, bool _restore_paused)
 	{
+		// For a resume the previous registration state is the rollback target:
+		// snapshot its object parameters before the plugin init can modify them.
+		plugin_parameter::objects_t restore_objects;
+		if (_restore_paused) {
+			std::lock_guard<std::mutex> lock(mtx_);
+			auto pit = plugin_params_.find(_plugin_id);
+			if (pit != plugin_params_.end())
+				restore_objects = pit->second->objects_;
+		}
+
 		auto errorCleanup = mg::util::scope_cleanup__create(
-			[w = weak_from_this(), &_plugin_id] {
+			[w = weak_from_this(), &_plugin_id, _restore_paused, restore_objects] {
 				// Do not touch this if the manager was released by a callback.
 				if (auto self = w.lock())
-					self->__abort_plugin(_plugin_id);
+					self->__abort_plugin(_plugin_id, _restore_paused, restore_objects);
 			});
 		
 		do {
@@ -733,7 +753,7 @@ namespace internal {
 				plugin_insts_.erase(inst_it);
 		});
 
-		auto ret = __initialize_plugin(_plugin_id, func);
+		auto ret = __initialize_plugin(_plugin_id, func, false);
 		if (ret < 0) {
 			__log(mgpf_loglvl_error, mm::c_format(256,
 				"Initialize plugin error. file(%s)", _path.data()));
@@ -854,7 +874,7 @@ namespace internal {
                 plugin_insts_.erase(inst_it);
         });
 
-        auto ret = __initialize_plugin(pi->id_, func);
+        auto ret = __initialize_plugin(pi->id_, func, true);
         if (ret < 0) {
             __log(mgpf_loglvl_error, mm::c_format(256,
                 "Initialize plugin error. file(%s)", params->path_.data()));
@@ -1296,6 +1316,11 @@ namespace internal {
                 auto& pp = pit.second;
                 if (!pp)
                     continue;
+                // Only published plugins are enumerated: a loading, pausing or
+                // unloading plugin has no stable object set yet.
+                if (pp->status_ != plugin_status_t::loaded &&
+                    pp->status_ != plugin_status_t::paused)
+                    continue;
 
                 for (auto& oit : pp->objects_)
                 {
@@ -1378,9 +1403,12 @@ namespace internal {
 		}
 	}
 
-	inline void manager::__abort_plugin(const mm::string_view& _plugin_id)
+	inline void manager::__abort_plugin(const mm::string_view& _plugin_id,
+		bool _restore_paused,
+		const plugin_parameter::objects_t& _restore_objects)
 	{
 		std::function<mgpf_exit_func_t> exit_func;
+		plugin_parameter::objects_t failed_objects;
 
 		{
 			std::lock_guard<std::mutex> lock(mtx_);
@@ -1388,11 +1416,12 @@ namespace internal {
 			if (pit == plugin_params_.end())
 				return;
 
-			// Initialization never published this plugin: roll back everything
-			// recorded during the failed attempt without firing uninstall
-			// notifications for objects the host never saw loaded.
-			__set_plugin_status_locked(_plugin_id, plugin_status_t::unloading);
+			failed_objects = pit->second->objects_;
+			if (!_restore_paused)
+				__set_plugin_status_locked(_plugin_id, plugin_status_t::unloading);
 
+			// Drop the instance created by this failed attempt (and every
+			// object instance it published), checking both id and pointer.
 			auto iit = plugin_insts_.find(_plugin_id);
 			if (iit != plugin_insts_.end()) {
 				auto inst = iit->second;
@@ -1405,10 +1434,15 @@ namespace internal {
 				plugin_insts_.erase(iit);
 			}
 
-			for (auto& o : pit->second->objects_) {
-				auto opit = object_params_.find(o.first);
-				if (opit != object_params_.end() && opit->second == o.second)
-					object_params_.erase(opit);
+			if (!_restore_paused) {
+				// A first-time init is rolled back completely: object
+				// parameters registered by it are dropped without firing
+				// uninstall notifications (they were never published).
+				for (auto& o : failed_objects) {
+					auto opit = object_params_.find(o.first);
+					if (opit != object_params_.end() && opit->second == o.second)
+						object_params_.erase(opit);
+				}
 			}
 		}
 
@@ -1424,7 +1458,28 @@ namespace internal {
 
 		std::lock_guard<std::mutex> lock(mtx_);
 		auto pit = plugin_params_.find(_plugin_id);
-		if (pit != plugin_params_.end()) {
+		if (pit == plugin_params_.end())
+			return;
+
+		if (_restore_paused) {
+			// Resume failed: restore the paused registration. Object ids added
+			// by this attempt are dropped; ids that existed before the attempt
+			// get their original parameter objects back.
+			for (auto& o : failed_objects) {
+				if (_restore_objects.find(o.first) == _restore_objects.end())
+					object_params_.erase(o.first);
+			}
+			for (auto& o : _restore_objects) {
+				if (o.second)
+					object_params_[o.first] = o.second;
+			}
+
+			auto pp = pit->second->copy();
+			pp->objects_ = _restore_objects;
+			pp->status_ = plugin_status_t::paused;
+			pit->second = pp;
+		}
+		else {
 			__set_plugin_status_locked(_plugin_id, plugin_status_t::unloaded);
 			plugin_params_.erase(pit);
 		}

@@ -536,3 +536,104 @@ TEST_CASE("manager - resume re-initializes after a throwing exit and the next pa
     REQUIRE(mgr->unload("dynplug") == 0);
     REQUIRE(probe.exit_count() == 2);
 }
+
+// ---------------------------------------------------------------------------
+// R06: resume must publish the instance only after initialization completes,
+// and a failed resume must keep the paused registration for a retry.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("manager - create_object during a resuming init is rejected",
+          "[manager][exit][r06]")
+{
+    plugin_probe probe;
+    REQUIRE(probe.open());
+    REQUIRE(probe.exit_reset() == 0);
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+    REQUIRE(probe.exit_count() == 1);
+
+    mmp::app_service_adapter app;
+    shrink_factory& factory = shrink_factory::instance();
+
+    int hook_calls = 0;
+    int reentry_created = 0;
+    long reentry_ec = 0;
+    bool in_hook = false;
+
+    // The plugin DLL reports "mgpf-test-init-hook" through the manager log
+    // callback after registering its objects and before init returns.
+    mgr->set_log_callback([&](mgpf_loglvl_e, const memepp::string_view& _sv)
+    {
+        if (in_hook)
+            return;   // ignore the log lines emitted by the create attempt itself
+
+        std::string text(reinterpret_cast<const char*>(_sv.data()), _sv.size());
+        if (text.find("mgpf-test-init-hook") == std::string::npos)
+            return;
+
+        ++hook_calls;
+        in_hook = true;
+        auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+        reentry_ec = (long)ec;
+        if (obj)
+            ++reentry_created;
+        in_hook = false;
+    });
+
+    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK=1"));
+    auto resume_ec = mgr->resume("dynplug");
+    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK="));
+
+    REQUIRE(resume_ec == 0);
+    REQUIRE(hook_calls == 1);
+    // The resumed instance must not be visible while init is still running.
+    CHECK(reentry_ec < 0);
+    CHECK(reentry_created == 0);
+
+    // Once resume returned, the plugin serves objects again.
+    auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+    REQUIRE(ec == 0);
+    REQUIRE(obj != nullptr);
+    obj.reset();
+
+    REQUIRE(mgr->unload("dynplug") == 0);
+}
+
+TEST_CASE("manager - a failed resume keeps the paused plugin registered for a retry",
+          "[manager][exit][r06]")
+{
+    plugin_probe probe;
+    REQUIRE(probe.open());
+    REQUIRE(probe.exit_reset() == 0);
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+    REQUIRE(probe.exit_count() == 1);
+
+    // Resume initialization fails after registering its objects.
+    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK=1"));
+    _putenv(const_cast<char*>("MGPF_TEST_INIT_FAIL_LATE=1"));
+    auto first = mgr->resume("dynplug");
+    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK="));
+    _putenv(const_cast<char*>("MGPF_TEST_INIT_FAIL_LATE="));
+
+    REQUIRE(first == -77);
+
+    // The failed resume must leave the plugin paused and still registered: the
+    // next resume retries and succeeds.
+    auto second = mgr->resume("dynplug");
+    REQUIRE(second == 0);
+
+    mmp::app_service_adapter app;
+    shrink_factory& factory = shrink_factory::instance();
+    auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+    REQUIRE(ec == 0);
+    REQUIRE(obj != nullptr);
+    obj.reset();
+
+    REQUIRE(mgr->unload("dynplug") == 0);
+    REQUIRE(probe.exit_count() == 2);   // the resumed instance exits once on unload
+}

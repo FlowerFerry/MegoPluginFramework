@@ -231,6 +231,13 @@ registered returns `MGEC__EXIST` and leaves the existing plugin untouched (use
 fails after registering objects, the registration is rolled back without
 uninstall notifications because those objects were never published.
 
+`resume` runs in the `loading` state: the new instance and any object
+registrations are not visible to other threads (`create_object` is rejected and
+`foreach_all_object_parameter` skips loading plugins) until initialization
+completes. If resume initialization fails, the plugin returns to `paused` with
+its previous object parameters and loading path preserved, so a later `resume`
+can retry.
+
 ## Version macros
 
 Defined in `mgpf/external/plugin.h`:
