@@ -397,6 +397,21 @@ TEST_CASE("plugin_fill - null object or small struct returns MGEC__INVAL", "[plu
                 (const MemeByte_t*)"t", 1) == MGEC__INVAL);
 }
 
+TEST_CASE("plugin_fill - struct size boundary values", "[plugin_valid][r10]")
+{
+    const mmint_t full = (mmint_t)sizeof(mgpf_plugin_t);
+    const MemeByte_t* type = (const MemeByte_t*)"test.type";
+    mgpf_plugin_t p{};
+
+    // -1, 0 and one byte short are rejected; the exact size and a larger
+    // compatible struct are accepted.
+    CHECK(mmp::default_plugin_fill_func(&p, (mmint_t)-1, type, 9) == MGEC__INVAL);
+    CHECK(mmp::default_plugin_fill_func(&p, 0, type, 9) == MGEC__INVAL);
+    CHECK(mmp::default_plugin_fill_func(&p, full - 1, type, 9) == MGEC__INVAL);
+    CHECK(mmp::default_plugin_fill_func(&p, full, type, 9) == 0);
+    CHECK(mmp::default_plugin_fill_func(&p, full + 32, type, 9) == 0);
+}
+
 TEST_CASE("plugin_valid - null object fails", "[plugin_valid]")
 {
     REQUIRE(mmp::default_plugin_valid_func(nullptr, (const MemeByte_t*)"t", 1) == -1);
@@ -1945,4 +1960,96 @@ TEST_CASE("manager - unload releases object parameters with subscribers",
     REQUIRE(mgr->unload("plug_r08s") == 0);
     REQUIRE(uninstall_calls == 1);
     REQUIRE(weak.expired());
+}
+
+// ---------------------------------------------------------------------------
+// R10: every entry point that receives a structure size must reject negative,
+// zero and too-small sizes; the exact size and larger compatible structs pass.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+MemeInteger_t g_r10_reg_neg   = 0;
+MemeInteger_t g_r10_reg_zero  = 0;
+MemeInteger_t g_r10_reg_short = 0;
+MemeInteger_t g_r10_reg_full  = 0;
+MemeInteger_t g_r10_reg_big   = 0;
+
+MemeInteger_t g_r10_info_neg   = 0;
+MemeInteger_t g_r10_info_zero  = 0;
+MemeInteger_t g_r10_info_short = 0;
+MemeInteger_t g_r10_info_full  = 0;
+MemeInteger_t g_r10_info_big   = 0;
+
+// Exercises the manager-side register callbacks while the init window gives
+// us a live manage handle.
+MemeInteger_t r10_probe_init(const mgpf_init_params* _params, mmint_t _stsize,
+                             mgpf_exit_func_ptr* _out)
+{
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+    auto ec = reg.init();
+    if (ec) return ec;
+
+    ec = reg.register_object<test_helper>("r10.object", (const MemeByte_t*)"test.type", 9);
+    if (ec) return ec;
+
+    auto manage = _params->manage_services->manage;
+
+    mgpf_register_params_t rp{};
+    rp.app_type      = (const MemeByte_t*)"test.type";
+    rp.app_type_slen = 9;
+    rp.create_func   = &test_helper::create_func;
+    rp.destroy_func  = &test_helper::destroy_func;
+
+    const MemeByte_t* extra_id = (const MemeByte_t*)"r10.extra";
+    const MemeByte_t* full_id  = (const MemeByte_t*)"r10.full";
+    const MemeByte_t* big_id   = (const MemeByte_t*)"r10.big";
+    const mmint_t full = (mmint_t)sizeof(mgpf_register_params_t);
+
+    g_r10_reg_neg   = _params->register_object(manage, extra_id, 9, &rp, (mmint_t)-1);
+    g_r10_reg_zero  = _params->register_object(manage, extra_id, 9, &rp, 0);
+    g_r10_reg_short = _params->register_object(manage, extra_id, 9, &rp, full - 1);
+    g_r10_reg_full  = _params->register_object(manage, full_id, 8, &rp, full);
+    g_r10_reg_big   = _params->register_object(manage, big_id, 7, &rp, full + 32);
+
+    mgpf_build_info_t info{};
+    info.ifacelang       = mgpf_ifacelang_C;
+    info.version         = MGPF_VER_NUMBER;
+    info.build_date      = (const MemeByte_t*)__DATE__;
+    info.build_date_slen = (mmint_t)(sizeof(__DATE__) - 1);
+    info.build_time      = (const MemeByte_t*)__TIME__;
+    info.build_time_slen = (mmint_t)(sizeof(__TIME__) - 1);
+
+    const mmint_t info_full = (mmint_t)sizeof(mgpf_build_info_t);
+
+    g_r10_info_neg   = _params->register_plugin_info(manage, &info, (mmint_t)-1);
+    g_r10_info_zero  = _params->register_plugin_info(manage, &info, 0);
+    g_r10_info_short = _params->register_plugin_info(manage, &info, info_full - 1);
+    g_r10_info_full  = _params->register_plugin_info(manage, &info, info_full);
+    g_r10_info_big   = _params->register_plugin_info(manage, &info, info_full + 32);
+
+    *_out = test_exit_func;
+    return 0;
+}
+
+} // namespace
+
+TEST_CASE("manager - register callbacks reject invalid struct sizes", "[manager][r10]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r10", r10_probe_init) == 0);
+
+    CHECK(g_r10_reg_neg == MGEC__INVAL);
+    CHECK(g_r10_reg_zero == MGEC__INVAL);
+    CHECK(g_r10_reg_short == MGEC__INVAL);
+    CHECK(g_r10_reg_full == 0);
+    CHECK(g_r10_reg_big == 0);
+
+    CHECK(g_r10_info_neg == MGEC__INVAL);
+    CHECK(g_r10_info_zero == MGEC__INVAL);
+    CHECK(g_r10_info_short == MGEC__INVAL);
+    CHECK(g_r10_info_full == 0);
+    CHECK(g_r10_info_big == 0);
+
+    REQUIRE(mgr->unload("plug_r10") == 0);
 }

@@ -40,12 +40,13 @@ namespace external {
 			return params_->register_plugin_info(params_->manage_services->manage, &info, sizeof(info));
 		}
 
-		// _InterfaceHelper mush has <static void * create_func(mgpf_obj_params *, rsize_t _stsize)>
-		// _InterfaceHelper mush has <static MemeInteger_t destroy_func(void *)>
+		// _InterfaceHelper must have <static void * create_func(mgpf_obj_params *, mmint_t _stsize)>
+		// _InterfaceHelper must have <static MemeInteger_t destroy_func(void *)>
 		template<typename _InterfaceHelper>
-		inline MemeInteger_t register_object(const memepp::string_view& _name, const MemeByte_t* _apptype, rsize_t _apptype_slen)
+		inline MemeInteger_t register_object(const memepp::string_view& _name, const MemeByte_t* _apptype, mmint_t _apptype_slen)
 		{
-			if (!params_ || sizeof(mgpf_init_params) > params_struct_size_)
+			if (!params_ || params_struct_size_ <= 0 ||
+				static_cast<mmint_t>(sizeof(mgpf_init_params)) > params_struct_size_)
 				return (MGEC__INVAL);
 
 			mgpf_register_params rp;

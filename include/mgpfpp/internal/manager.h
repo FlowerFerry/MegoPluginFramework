@@ -54,7 +54,8 @@ namespace internal {
 	inline MemeInteger_t default_plugin_fill_func(
                 mgpf_plugin_t* _object, mmint_t _struct_size, const MemeByte_t* _app_type, mmint_t _app_type_slen)
 	{
-		if (MEGO_SYMBOL__UNLIKELY(!_object || sizeof(mgpf_plugin_t) > _struct_size))
+		if (MEGO_SYMBOL__UNLIKELY(!_object || _struct_size <= 0 ||
+			static_cast<mmint_t>(sizeof(mgpf_plugin_t)) > _struct_size))
 			return (MGEC__INVAL);
 
 		auto app_type = __app_type_view(_app_type, _app_type_slen);

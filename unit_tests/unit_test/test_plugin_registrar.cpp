@@ -143,3 +143,57 @@ TEST_CASE("plugin_registrar - register_object success forwards name, app_type an
     REQUIRE(g_cap.reg.create_func == helper_noop::create_func);
     REQUIRE(g_cap.reg.destroy_func == helper_noop::destroy_func);
 }
+
+TEST_CASE("plugin_registrar - init rejects zero struct size", "[registrar][r10]")
+{
+    mgpf_init_params_t p{};
+    make_params(p);
+    mgpfpp::external::plugin_registrar reg(&p, 0);
+    REQUIRE(reg.init() == MGEC__INVAL);
+}
+
+TEST_CASE("plugin_registrar - init accepts a larger compatible struct size", "[registrar][r10]")
+{
+    g_cap = capture_t{};
+    mgpf_init_params_t p{};
+    make_params(p);
+    mgpfpp::external::plugin_registrar reg(&p, (mmint_t)sizeof(mgpf_init_params) + 32);
+    REQUIRE(reg.init() == 0);
+    REQUIRE(g_cap.info_calls == 1);
+}
+
+TEST_CASE("plugin_registrar - register_object rejects invalid struct sizes",
+          "[registrar][r10]")
+{
+    g_cap = capture_t{};
+    mgpf_init_params_t p{};
+    make_params(p);
+
+    const mmint_t full = (mmint_t)sizeof(mgpf_init_params);
+
+    // -1, 0 and a too-small struct are rejected before any callback runs.
+    {
+        mgpfpp::external::plugin_registrar reg(&p, (mmint_t)-1);
+        CHECK(reg.register_object<helper_noop>("obj", (const MemeByte_t*)"type", 4) == MGEC__INVAL);
+    }
+    {
+        mgpfpp::external::plugin_registrar reg(&p, 0);
+        CHECK(reg.register_object<helper_noop>("obj", (const MemeByte_t*)"type", 4) == MGEC__INVAL);
+    }
+    {
+        mgpfpp::external::plugin_registrar reg(&p, full - 1);
+        CHECK(reg.register_object<helper_noop>("obj", (const MemeByte_t*)"type", 4) == MGEC__INVAL);
+    }
+    CHECK(g_cap.object_calls == 0);
+
+    // The exact struct size and a larger compatible struct are accepted.
+    {
+        mgpfpp::external::plugin_registrar reg(&p, full);
+        REQUIRE(reg.register_object<helper_noop>("obj", (const MemeByte_t*)"type", 4) == 0);
+    }
+    {
+        mgpfpp::external::plugin_registrar reg(&p, full + 32);
+        REQUIRE(reg.register_object<helper_noop>("obj", (const MemeByte_t*)"type", 4) == 0);
+    }
+    REQUIRE(g_cap.object_calls == 2);
+}
