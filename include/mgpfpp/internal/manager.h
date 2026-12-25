@@ -1240,11 +1240,17 @@ namespace internal {
 		};
 
 		_object = (_adapter.create_adapt(object, destroy_catch_func));
-		if (_object)
-		{
-			objectCleanup.cancel();
-			decrementCleanup.cancel();
+		if (!_object) {
+			// The adapter factory failed: report an error and let the cleanup
+			// guards release the plugin object and the plugin reference.
+			__log(mgpf_loglvl_warning, mm::c_format(256,
+				"The plugin(%s) object(%s) adapter creation failed",
+				_plugin_id.to_string().data(), _object_id.to_string().data()));
+			return -1;
 		}
+
+		objectCleanup.cancel();
+		decrementCleanup.cancel();
 		return 0;
 	}
 

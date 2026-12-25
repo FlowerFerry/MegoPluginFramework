@@ -2122,3 +2122,62 @@ TEST_CASE("manager - objloaded callbacks throwing unknown exceptions do not brea
 
     CHECK(mgr->unload("plug_r11") == 0);
 }
+
+// ---------------------------------------------------------------------------
+// R12: create_object_ptr must report failure when the adapter factory returns
+// a null adapter, and the plugin object must still be released exactly once.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct null_adapter_factory : public mmp::object_adapter<test_adapter, test_object_header>
+{
+    memepp::string app_type() const override { return "test.type"; }
+
+    mmp::iplugin* create_adapt(void*, const std::function<mgpf_destroy_func_t>&) override
+    {
+        return nullptr;
+    }
+
+    static null_adapter_factory& instance()
+    {
+        static null_adapter_factory f;
+        return f;
+    }
+};
+
+} // namespace
+
+TEST_CASE("manager - create_object_ptr reports failure when the adapter is null",
+          "[manager][create][r12]")
+{
+    g_object_created     = 0;
+    g_object_destroyed   = 0;
+    g_object_fill_type   = (const MemeByte_t*)"test.type";
+    g_object_fill_length = 9;
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r12", counting_plugin_init) == 0);
+
+    mmp::app_service_adapter app;
+
+    // Direct low-level call: a null adapter is a failure, not a success.
+    mmp::iplugin* raw = nullptr;
+    auto ec = mgr->create_object_ptr("counted.object", "plug_r12", app,
+                                     null_adapter_factory::instance(), raw);
+    CHECK(ec != 0);
+    CHECK(raw == nullptr);
+    CHECK(g_object_created == 1);
+    CHECK(g_object_destroyed == 1);   // released exactly once
+
+    // The template wrapper reports failure as well.
+    auto [obj, tec] = mgr->create_object("counted.object", "plug_r12", app,
+                                         null_adapter_factory::instance());
+    CHECK(tec != 0);
+    CHECK(obj == nullptr);
+    CHECK(g_object_created == 2);
+    CHECK(g_object_destroyed == 2);
+
+    // The plugin reference was released: the plugin unloads cleanly.
+    REQUIRE(mgr->unload("plug_r12") == 0);
+}
