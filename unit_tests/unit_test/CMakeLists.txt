@@ -166,6 +166,25 @@ if (WIN32)
     target_sources(${PROJECT_NAME} PRIVATE test_plugin_exit.cpp)
 endif()
 
+# --- Host example (examples/manager/main.cpp) ---
+add_executable(mgpf_example_manager
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../examples/manager/main.cpp)
+target_compile_features(mgpf_example_manager PRIVATE cxx_std_17)
+target_include_directories(mgpf_example_manager PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${MGPF_MEMESTRING_SOURCE_DIR}/include
+    ${utf-cpp_SOURCE_DIR}/include)
+target_link_libraries(mgpf_example_manager PRIVATE ${MEMESTRING_PROJECT_NAME})
+if (MSVC)
+    target_compile_options(mgpf_example_manager PRIVATE /utf-8 /bigobj)
+endif()
+if (WIN32)
+    add_custom_command(TARGET mgpf_example_manager POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:${MEMESTRING_PROJECT_NAME}>
+            $<TARGET_FILE_DIR:mgpf_example_manager>)
+endif()
+
 enable_testing()
 add_test(NAME mgpf_unittest COMMAND ${PROJECT_NAME})
 

@@ -82,7 +82,7 @@ MemeInteger_t mgpf_init(const mgpf_init_params_t* _params, mmint_t _stsize,
     if (fail_init && std::strcmp(fail_init, "1") == 0)
         return -1;
 
-    mgpfpp::external::plugin_registrar reg(_params, (rsize_t)_stsize);
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
     auto ec = reg.init();
     if (ec) return ec;
     ec = reg.register_object<plugin_helper>("dyn.object", (const MemeByte_t*)"test.type", 9);

@@ -18,14 +18,16 @@ objects through typed C++ adapters.
 - CMake 3.14 or newer.
 - A C++17 compiler (MSVC, GCC, Clang).
 - Network access on the first configure: the build downloads MemeString
-  (pinned revision) and utf-cpp. Catch2 v2.13.9 is vendored. A local
+  (pinned revision) and utf-cpp. Catch2 v2.13.9 is taken from the vendored
+  `unit_tests/unit_test/deps/catch2-v2.13.9-single_include` directory when it
+  exists and fetched with FetchContent when it is absent. A local
   `deps/MemeString` checkout can be used instead by opting in explicitly with
   `-DMGPF_USE_LOCAL_MEMESTRING=ON`.
 
 ## Build and test
 
 The library itself is header-only. The only CMake entry point in this
-repository is the unit test project:
+repository is the unit test project; it also builds the host example:
 
 ```sh
 cmake -B build -S unit_tests/unit_test -DCMAKE_BUILD_TYPE=Release
@@ -91,7 +93,22 @@ object.reset();
 manager->unload("demo");
 ```
 
-`examples/manager/main.cpp` is a complete, runnable version of this flow.
+`examples/manager/main.cpp` is a complete, runnable version of this flow. The
+test project builds it as the `mgpf_example_manager` target:
+
+```sh
+cmake --build build --config Release --target mgpf_example_manager
+./build/mgpf_example_manager              # single-config (MinGW, Makefiles, Ninja)
+./build/Release/mgpf_example_manager.exe  # Visual Studio (multi-config)
+```
+
+Expected output:
+
+```
+object value = 42
+plugin exit
+done
+```
 
 ### Manager notes
 
@@ -113,12 +130,28 @@ manager->unload("demo");
 
 ### Entry point
 
-A plugin implements `mgpf_init` exactly once:
+A plugin is a function with the `mgpf_init_func_t` signature:
 
 ```cpp
-#include <mgpf/external/plugin.h>
-#include <mgpfpp/external/plugin_registrar.h>
+MemeInteger_t init(const mgpf_init_params* _params,
+                   mmint_t _stsize, mgpf_exit_func_ptr* _out);
+```
 
+How it is connected to the manager depends on how the plugin is shipped:
+
+- Static (built-in) plugin: the host passes any function with this signature to
+  `manager::init_plugin(id, func)`. The function name is arbitrary; the host
+  quick start above uses `demo_plugin_init`.
+- Dynamic plugin (DLL / shared library): the manager resolves the exported
+  symbol `mgpf_init` from the loaded module, so the library must define a
+  function with exactly that name. `mgpf/external/plugin.h` declares it with
+  `MGPF_PLUGIN_API` (`extern "C"` plus the platform export attribute), so
+  including that header and defining `mgpf_init` with the matching signature
+  exports the symbol; no separate export macro is required.
+
+A complete static entry point, as used by `examples/manager/main.cpp`:
+
+```cpp
 static MemeInteger_t demo_exit()
 {
     // called once when the plugin is paused or unloaded
@@ -143,8 +176,33 @@ MemeInteger_t demo_plugin_init(const mgpf_init_params* _params,
 }
 ```
 
-The exported symbol is declared in `mgpf/external/plugin.h`; no extra export
-macro is required in the plugin project.
+A complete dynamic plugin definition uses the required exported name
+(`demo_exit` and `demo_helper` are the same as in the static example above):
+
+```cpp
+#include <mgpf/external/plugin.h>
+#include <mgpfpp/external/plugin_registrar.h>
+
+MemeInteger_t mgpf_init(const mgpf_init_params* _params,
+                        mmint_t _stsize, mgpf_exit_func_ptr* _out)
+{
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+
+    auto ec = reg.init();
+    if (ec) return ec;
+
+    ec = reg.register_object<demo_helper>("demo.object",
+                                          (const MemeByte_t*)"demo.type", 9);
+    if (ec) return ec;
+
+    *_out = demo_exit;
+    return 0;
+}
+```
+
+The host loads it with `manager::load_by_path(id, path)`. For inspection, the
+exported symbol can be verified with `dumpbin /exports` on Windows or
+`nm -D` on Linux (`mgpf_init` must appear as an exported text symbol).
 
 ### Object registration
 
@@ -303,12 +361,24 @@ Defined in `mgpf/external/plugin.h`:
 | `MGPF_VER_MAJOR` | `0` | major version number |
 | `MGPF_VER_MINOR` | `1` | minor version number |
 | `MGPF_VER_PATCH` | `0` | patch version number |
-| `MGPF_VER_NUMBER` | `100000` | packed `(major << 16) | (minor << 8) | patch` |
+| `MGPF_VER_NUMBER` | `100000` | decimal-packed version (`major * 10000000 + minor * 100000 + patch`) |
 | `MGPF_VER_STRING` | `"0.1.0"` | human-readable version |
+
+`MGPF_VER_NUMBER` is produced by `MEGO__MAKE_VERSION_NUMBER(major, minor,
+patch)` and uses decimal fields, not bit shifts:
+
+```
+((major % 100) * 10000000) + ((minor % 100) * 100000) + (patch % 100000)
+```
+
+So major and minor are limited to 0-99 and patch to 0-99999, and `0.1.0`
+encodes to `0 * 10000000 + 1 * 100000 + 0 = 100000`.
 
 `MEGO__MAKE_VERSION_NUMBER`, `MEGO__GET_VERSION_MAJOR`,
 `MEGO__GET_VERSION_MINOR` and `MEGO__GET_VERSION_PATCH` are available for
-comparisons.
+comparisons. The getters decode the same decimal layout:
+`major = (value / 10000000) % 100`, `minor = (value / 100000) % 100`,
+`patch = value % 100000`.
 
 ## Platform support
 
@@ -327,8 +397,9 @@ it is not exercised here.
 
 - [MemeString](https://github.com/FlowerFerry/MemeString) - strings,
   `string_view`, error codes, scope utilities, dynamic library loader. The
-  build fetches a pinned revision unless a local `deps/MemeString` working
-  copy is present.
+  build fetches a pinned revision unless local dependency mode is enabled
+  (`-DMGPF_USE_LOCAL_MEMESTRING=ON`).
 - [utf-cpp](https://github.com/ww898/utf-cpp) v2.2.4 - UTF conversion used by
   the error message formatter.
-- [Catch2](https://github.com/catchorg/Catch2) v2.13.9 - tests only.
+- [Catch2](https://github.com/catchorg/Catch2) v2.13.9 - tests only; used from
+  the vendored single-include directory when present, downloaded otherwise.
