@@ -104,6 +104,10 @@ manager->unload("demo");
   instances are rejected at compile time.
 - `create_object` requires a factory that exposes
   `static Factory& instance()` returning `Factory&`.
+- `app_service_adapter` is non-copyable and non-movable: the embedded
+  `mgpf_app_services` table stores a pointer to the adapter itself, so a copy
+  would dispatch callbacks into the original. Pass adapters by reference and
+  keep one adapter alive per service context.
 
 ## Writing a plugin
 
@@ -274,6 +278,16 @@ Unloading a `paused` plugin still delivers one uninstall notification per
 registered object, releases the object parameters, and does not call `exit`
 again. Object-parameter cleanup does not depend on whether an uninstall
 subscriber is registered for the application type.
+
+`foreach_all_object_parameter` snapshots the published (plugin, object) pairs
+under the lock and invokes the callback with the lock released, so callbacks
+may re-enter the manager. The callback receives read-only views
+(`const_plugin_param_ptr` / `const_object_param_ptr`, i.e.
+`std::shared_ptr<const T>`); `plugin_parameter::objects_` stores const
+object-parameter pointers as well, so neither the plugin parameter nor nested
+objects can be mutated through the enumeration result. The snapshot keeps an
+entry alive if the callback unloads its plugin, but such an entry is a stale
+view.
 
 The plugin initialization function must return `0` for success; any non-zero
 result (negative or positive) is a failure. `init_plugin`, `load_by_path` and

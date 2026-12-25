@@ -102,6 +102,15 @@ namespace internal {
 
 		virtual ~app_service_adapter() {}
 
+		// The service table embeds a raw pointer to this adapter; copying it
+		// would leave the copy's callbacks dispatching into the original.
+		// A copy would also not be a distinct service context. Adapters are
+		// passed by reference and never need value semantics.
+		app_service_adapter(const app_service_adapter&) = delete;
+		app_service_adapter& operator=(const app_service_adapter&) = delete;
+		app_service_adapter(app_service_adapter&&) = delete;
+		app_service_adapter& operator=(app_service_adapter&&) = delete;
+
 		inline mgpf_app_version_t version() const
 		{
 			return application_services_.version;
@@ -215,6 +224,10 @@ namespace internal {
 		mm::string app_type_;
 	};
     typedef std::shared_ptr<object_parameter> object_param_ptr;
+    //! @brief Read-only view handed to enumeration callbacks. The pointee is
+    //!        shared with the manager, so the view keeps it alive without
+    //!        allowing the callback to change manager state.
+    typedef std::shared_ptr<const object_parameter> const_object_param_ptr;
 
 	struct __object_instance
 	{
@@ -241,7 +254,10 @@ namespace internal {
 	struct plugin_parameter
 	{
 		typedef mm::string_view object_id_view_t;
-		typedef std::unordered_map<object_id_view_t, object_param_ptr > objects_t;
+		// Stored as const pointers: object parameters are filled before they
+		// are inserted and never mutated afterwards. Const pointers keep
+		// nested lookups read-only for enumeration callbacks too.
+		typedef std::unordered_map<object_id_view_t, const_object_param_ptr> objects_t;
 
         plugin_parameter() 
 		    : version_(MGPF_VER_NUMBER)
@@ -277,6 +293,8 @@ namespace internal {
 		plugin_status_t status_;
 	};
     typedef std::shared_ptr<plugin_parameter> plugin_param_ptr;
+    //! @brief Read-only view of a plugin parameter for enumeration callbacks.
+    typedef std::shared_ptr<const plugin_parameter> const_plugin_param_ptr;
 
 	struct __plugin_instance
 	{
@@ -393,7 +411,8 @@ namespace internal {
             bool __is_return_bool = 
                 std::is_same<bool, 
 			        typename std::result_of<__function(
-						const plugin_param_ptr&, const object_param_ptr&)>::type>::value
+						const const_plugin_param_ptr&,
+						const const_object_param_ptr&)>::type>::value
 		>
         inline void foreach_all_object_parameter(
 			__object_factory& _factory,
@@ -455,7 +474,7 @@ namespace internal {
 			const mm::string_view& _id, const __plugin_instance_ptr& _inst,
 			plugin_status_t _final_status);
 
-        object_param_ptr __find_object_param_sync(
+        const_object_param_ptr __find_object_param_sync(
 			const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id);
         __object_instance_ptr __find_object_instance_sync(
             const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id);
@@ -1317,11 +1336,12 @@ namespace internal {
 	{
         // Snapshot the (plugin, object) pairs while holding the lock, then
         // release it before invoking the callback. The callback may therefore
-        // call back into the manager. The snapshot holds shared pointers, so an
-        // entry stays alive even if the callback unloads its plugin; such an
-        // entry is a stale but valid view. Traversal order is unspecified, and
+        // call back into the manager. The snapshot holds read-only shared
+        // pointers, so the callback cannot mutate manager state and an entry
+        // stays alive even if the callback unloads its plugin; such an entry
+        // is a stale but valid view. Traversal order is unspecified, and
         // objects registered after the snapshot is taken are not visited.
-        std::vector<std::pair<plugin_param_ptr, object_param_ptr>> snapshot;
+        std::vector<std::pair<const_plugin_param_ptr, const_object_param_ptr>> snapshot;
         {
             std::lock_guard<std::mutex> locker(mtx_);
 
@@ -1534,7 +1554,7 @@ namespace internal {
         return 0;
 	}
 
-	inline object_param_ptr manager::__find_object_param_sync(
+	inline const_object_param_ptr manager::__find_object_param_sync(
 		const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id)
 	{
         auto ppit = plugin_params_.find(_plugin_id);
@@ -1718,8 +1738,8 @@ namespace internal {
 			// Each initialization builds a fresh registration set: an object id
 			// already present in this initialization is a duplicate and is
 			// rejected instead of keeping a stale parameter.
-			auto objparam = __find_object_param_sync(_plugin_id, _object_id);
-			if (objparam) {
+			auto existing = __find_object_param_sync(_plugin_id, _object_id);
+			if (existing) {
 				locker.unlock();
 				__log(mgpf_loglvl_warning, mm::c_format(256,
 					"The object(%s) registered by the plugin(%s) is duplicated in this initialization",
@@ -1727,7 +1747,7 @@ namespace internal {
 				return (MGEC__EXIST);
 			}
 
-			objparam = std::make_shared<object_parameter>();
+			auto objparam = std::make_shared<object_parameter>();
 			objparam->id_ = _object_id.to_string();
 			objparam->app_type_ = app_type;
 

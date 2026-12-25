@@ -201,7 +201,7 @@ MemeInteger_t plugin_b_two_objects_init(const mgpf_init_params* _params, mmint_t
                                  "pluginB.object.1", "pluginB.object.2");
 }
 
-std::string parameter_key(const mmp::plugin_param_ptr& _pp, const mmp::object_param_ptr& _op)
+std::string parameter_key(const mmp::const_plugin_param_ptr& _pp, const mmp::const_object_param_ptr& _op)
 {
     return std::string((const char*)_pp->id_.bytes(), (size_t)_pp->id_.size())
          + "/"
@@ -1058,7 +1058,7 @@ TEST_CASE("manager - foreach_all_object_parameter visits every plugin/object pai
     test_factory& factory = test_factory::instance();
     std::vector<std::string> seen;
     mgr->foreach_all_object_parameter(factory,
-        [&](const mmp::plugin_param_ptr& _pp, const mmp::object_param_ptr& _op)
+        [&](const mmp::const_plugin_param_ptr& _pp, const mmp::const_object_param_ptr& _op)
         {
             seen.push_back(parameter_key(_pp, _op));
         });
@@ -1083,7 +1083,7 @@ TEST_CASE("manager - foreach_all_object_parameter continues while the bool callb
     test_factory& factory = test_factory::instance();
     std::vector<std::string> seen;
     mgr->foreach_all_object_parameter(factory,
-        [&](const mmp::plugin_param_ptr& _pp, const mmp::object_param_ptr& _op) -> bool
+        [&](const mmp::const_plugin_param_ptr& _pp, const mmp::const_object_param_ptr& _op) -> bool
         {
             seen.push_back(parameter_key(_pp, _op));
             return true;
@@ -1105,7 +1105,7 @@ TEST_CASE("manager - foreach_all_object_parameter stops when the bool callback r
     test_factory& factory = test_factory::instance();
     std::vector<std::string> seen;
     mgr->foreach_all_object_parameter(factory,
-        [&](const mmp::plugin_param_ptr& _pp, const mmp::object_param_ptr& _op) -> bool
+        [&](const mmp::const_plugin_param_ptr& _pp, const mmp::const_object_param_ptr& _op) -> bool
         {
             seen.push_back(parameter_key(_pp, _op));
             return seen.size() < 2;
@@ -1870,7 +1870,7 @@ TEST_CASE("manager - re-registering an object id keeps parameter and factory con
 
     std::string stored_type;
     mgr->foreach_all_object_parameter(app_type_factory::instance(),
-        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        [&](const mmp::const_plugin_param_ptr&, const mmp::const_object_param_ptr& _op)
         {
             stored_type.assign((const char*)_op->app_type_.data(), (size_t)_op->app_type_.size());
         });
@@ -1922,10 +1922,10 @@ TEST_CASE("manager - unload releases object parameters without subscribers",
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->init_plugin("plug_r08", good_plugin_init) == 0);
 
-    std::weak_ptr<mmp::object_parameter> weak;
+    std::weak_ptr<const mmp::object_parameter> weak;
     int enumerated = 0;
     mgr->foreach_all_object_parameter(test_factory::instance(),
-        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        [&](const mmp::const_plugin_param_ptr&, const mmp::const_object_param_ptr& _op)
         {
             ++enumerated;
             weak = _op;
@@ -1949,9 +1949,9 @@ TEST_CASE("manager - unload releases object parameters with subscribers",
     mgr->register_uninstall_callback("caller", "test.type",
         [&](const memepp::string_view&, const memepp::string_view&) { ++uninstall_calls; });
 
-    std::weak_ptr<mmp::object_parameter> weak;
+    std::weak_ptr<const mmp::object_parameter> weak;
     mgr->foreach_all_object_parameter(test_factory::instance(),
-        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        [&](const mmp::const_plugin_param_ptr&, const mmp::const_object_param_ptr& _op)
         {
             weak = _op;
         });
@@ -2180,4 +2180,126 @@ TEST_CASE("manager - create_object_ptr reports failure when the adapter is null"
 
     // The plugin reference was released: the plugin unloads cleanly.
     REQUIRE(mgr->unload("plug_r12") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// R16: the default app handle of an app_service_adapter must always point at
+// the adapter itself. Either the adapter is non-copyable, or a copy rebinds
+// the handle to the new object.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+template<typename Adapter>
+void r16_check_copy_construct()
+{
+    if constexpr (std::is_copy_constructible<Adapter>::value)
+    {
+        Adapter original;
+        original.version(42);
+
+        Adapter copy(original);
+        CHECK(copy.application_services().app == reinterpret_cast<mgpf_app_ptr>(&copy));
+        CHECK(copy.application_services().app != reinterpret_cast<mgpf_app_ptr>(&original));
+        CHECK(copy.version() == 42);
+        CHECK(original.application_services().app == reinterpret_cast<mgpf_app_ptr>(&original));
+    }
+    else
+    {
+        SUCCEED("app_service_adapter is not copy constructible");
+    }
+}
+
+template<typename Adapter>
+void r16_check_copy_assign()
+{
+    if constexpr (std::is_copy_assignable<Adapter>::value)
+    {
+        Adapter original;
+        original.version(42);
+
+        Adapter assigned;
+        assigned = original;
+        CHECK(assigned.application_services().app == reinterpret_cast<mgpf_app_ptr>(&assigned));
+        CHECK(assigned.application_services().app != reinterpret_cast<mgpf_app_ptr>(&original));
+        CHECK(assigned.version() == 42);
+        CHECK(original.application_services().app == reinterpret_cast<mgpf_app_ptr>(&original));
+    }
+    else
+    {
+        SUCCEED("app_service_adapter is not copy assignable");
+    }
+}
+
+} // namespace
+
+TEST_CASE("app_service_adapter - copies rebind the default callback handle to themselves",
+          "[app_service][r16]")
+{
+    mmp::app_service_adapter self;
+    CHECK(self.application_services().app == reinterpret_cast<mgpf_app_ptr>(&self));
+
+    r16_check_copy_construct<mmp::app_service_adapter>();
+    r16_check_copy_assign<mmp::app_service_adapter>();
+}
+
+// ---------------------------------------------------------------------------
+// R15: the enumeration callback must not be able to mutate manager state
+// through the returned parameters, while re-entering the manager stays allowed.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+template<typename Manager, typename Factory>
+void r15_probe(Manager& _mgr, Factory& _factory, int& _reentry_ec)
+{
+    _mgr.foreach_all_object_parameter(_factory,
+        [&](const auto& _pp, const auto& _op)
+        {
+            using pointee_t = std::remove_reference_t<decltype(*_op)>;
+            if constexpr (!std::is_const<pointee_t>::value)
+            {
+                // Mutable view: try to change the stored application type.
+                _op->app_type_ = memepp::string("other.type", 10);
+            }
+
+            // Re-entering the manager from the callback must stay allowed.
+            _reentry_ec = (int)_mgr.unload("no.such.plugin");
+        });
+}
+
+} // namespace
+
+TEST_CASE("manager - enumeration does not expose mutable manager state",
+          "[manager][foreach][r15]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r15", good_plugin_init) == 0);
+
+    mmp::app_service_adapter app;
+    test_factory& factory = test_factory::instance();
+
+    // Sanity: creation works before the enumeration.
+    {
+        auto [obj, ec] = mgr->create_object("test.object", "plug_r15", app, factory);
+        REQUIRE(ec == 0);
+        REQUIRE(obj != nullptr);
+        obj.reset();
+    }
+
+    int reentry_ec = 0;
+    r15_probe(*mgr, factory, reentry_ec);
+
+    // The callback could re-enter the manager.
+    CHECK(reentry_ec == MGEC__NOENT);
+
+    // The manager state must be unaffected by the enumeration: creating with
+    // the original application type still succeeds.
+    auto [obj, ec] = mgr->create_object("test.object", "plug_r15", app, factory);
+    CHECK(ec == 0);
+    CHECK(obj != nullptr);
+    if (obj)
+        obj.reset();
+
+    REQUIRE(mgr->unload("plug_r15") == 0);
 }

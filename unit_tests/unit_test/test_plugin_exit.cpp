@@ -681,7 +681,7 @@ TEST_CASE("manager - resume drops objects that are no longer registered",
     int enumerated = 0;
     std::string enumerated_id;
     mgr->foreach_all_object_parameter(factory,
-        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        [&](const mmp::const_plugin_param_ptr&, const mmp::const_object_param_ptr& _op)
         {
             ++enumerated;
             enumerated_id.assign((const char*)_op->id_.data(), (size_t)_op->id_.size());
@@ -725,9 +725,9 @@ TEST_CASE("manager - unloading a paused plugin notifies once and releases its pa
     REQUIRE(probe.exit_count() == 1);
 
     shrink_factory& factory = shrink_factory::instance();
-    std::vector<std::weak_ptr<mmp::object_parameter>> weak_params;
+    std::vector<std::weak_ptr<const mmp::object_parameter>> weak_params;
     mgr->foreach_all_object_parameter(factory,
-        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        [&](const mmp::const_plugin_param_ptr&, const mmp::const_object_param_ptr& _op)
         {
             weak_params.emplace_back(_op);
         });
