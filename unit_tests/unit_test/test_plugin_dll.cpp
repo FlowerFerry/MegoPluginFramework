@@ -113,6 +113,16 @@ MemeInteger_t mgpf_init(const mgpf_init_params_t* _params, mmint_t _stsize,
             return -77;
     }
 
+    // Test hook: return a caller-chosen non-zero result code after registering
+    // the objects, to exercise the non-zero (including positive) init results.
+    // "0" falls through to the normal success path.
+    const char* init_result = std::getenv("MGPF_TEST_INIT_RESULT");
+    if (init_result && *init_result) {
+        int value = std::atoi(init_result);
+        if (value != 0)
+            return (MemeInteger_t)value;
+    }
+
     *_out = plugin_exit;
     return 0;
 }

@@ -339,14 +339,11 @@ namespace internal {
 		typedef uninstall_callback objloaded_callback;
 
 		typedef std::unordered_map<plugin_id_view_t, plugin_param_ptr > plugin_params_t;
-		typedef std::unordered_map<object_id_view_t, object_param_ptr > object_params_t;
 
 		typedef std::unordered_map<mm::string_view, __user_handle_ptr> user_handles_t;
 
 		typedef std::unordered_map<plugin_id_view_t,
 			__plugin_instance_ptr > plugin_instances_t;
-		typedef std::unordered_map<object_id_view_t,
-			__object_instance_ptr > object_instances_t;
 
 		//! @brief Creates the manager. The constructor is private because the
 		//! manager relies on shared ownership (weak_from_this) to release the
@@ -428,8 +425,8 @@ namespace internal {
 			bool _restore_paused,
 			const plugin_parameter::objects_t& _restore_objects);
 
-		//! @brief Notify the uninstall callbacks of every object parameter and
-		//!        drop those parameters. mtx_ is not held across callbacks.
+		//! @brief Notify the uninstall callbacks of every object parameter.
+		//!        mtx_ is not held across callbacks.
 		inline void __notify_uninstall(const mm::string_view& _plugin_id,
 			const plugin_parameter::objects_t& _objects);
 
@@ -501,9 +498,7 @@ namespace internal {
 
 		mutable std::mutex mtx_;
 		plugin_params_t plugin_params_;
-		object_params_t object_params_;
 		plugin_instances_t plugin_insts_;
-		object_instances_t object_insts_;
 
 		user_handles_t user_handles_;
 	};
@@ -613,7 +608,7 @@ namespace internal {
 				"plugin initialization function throws an unknown exception and plugin id(%s)", _plugin_id.data()));
 			return -1;
 		}
-		if (ret) {
+		if (ret != 0) {
 			__log(mgpf_loglvl_error, mm::c_format(256,
 				"plugin initialization function failed and plugin id(%s), errcode(%d)", _plugin_id.data(), int(ret)));
 			return ret;
@@ -690,20 +685,6 @@ namespace internal {
             if (pit == plugin_params_.end())
                 break;
 
-            if (_restore_paused) {
-                // A successful resume replaces the previous registration set:
-                // drop global parameters of objects this init no longer
-                // registered (their object instances were removed at pause).
-                for (auto& o : restore_objects) {
-                    if (pit->second->objects_.find(o.first) ==
-                        pit->second->objects_.end()) {
-                        auto opit = object_params_.find(o.first);
-                        if (opit != object_params_.end() && opit->second == o.second)
-                            object_params_.erase(opit);
-                    }
-                }
-            }
-
 			auto pp = pit->second->copy();
 			pp->status_ = plugin_status_t::loaded;
             pit->second = pp;
@@ -776,7 +757,7 @@ namespace internal {
 		});
 
 		auto ret = __initialize_plugin(_plugin_id, func, false);
-		if (ret < 0) {
+		if (ret != 0) {
 			__log(mgpf_loglvl_error, mm::c_format(256,
 				"Initialize plugin error. file(%s)", _path.data()));
 			return ret;
@@ -897,7 +878,7 @@ namespace internal {
         });
 
         auto ret = __initialize_plugin(pi->id_, func, true);
-        if (ret < 0) {
+        if (ret != 0) {
             __log(mgpf_loglvl_error, mm::c_format(256,
                 "Initialize plugin error. file(%s)", params->path_.data()));
             return ret;
@@ -954,16 +935,11 @@ namespace internal {
 		_locker.lock();
 
 		// Re-lock and verify both the plugin id and the instance pointer: only
-		// the instance this call started with may be erased.
+		// the instance this call started with may be erased. The instance owns
+		// its object instances, so erasing it releases them as well.
 		auto iit = plugin_insts_.find(_id);
-		if (iit != plugin_insts_.end() && iit->second == _inst) {
-			for (auto& o : _inst->objects_) {
-				auto oiit = object_insts_.find(o.first);
-				if (oiit != object_insts_.end() && oiit->second == o.second)
-					object_insts_.erase(oiit);
-			}
+		if (iit != plugin_insts_.end() && iit->second == _inst)
 			plugin_insts_.erase(iit);
-		}
 
 		__set_plugin_status_locked(_id, _final_status);
 		_locker.unlock();
@@ -1417,11 +1393,6 @@ namespace internal {
 					}
 				}
 			}
-
-			std::lock_guard<std::mutex> op_locker(mtx_);
-			auto opit = object_params_.find(o.first);
-			if (opit != object_params_.end() && opit->second == o.second)
-				object_params_.erase(opit);
 		}
 	}
 
@@ -1430,7 +1401,6 @@ namespace internal {
 		const plugin_parameter::objects_t& _restore_objects)
 	{
 		std::function<mgpf_exit_func_t> exit_func;
-		plugin_parameter::objects_t failed_objects;
 
 		{
 			std::lock_guard<std::mutex> lock(mtx_);
@@ -1438,33 +1408,16 @@ namespace internal {
 			if (pit == plugin_params_.end())
 				return;
 
-			failed_objects = pit->second->objects_;
 			if (!_restore_paused)
 				__set_plugin_status_locked(_plugin_id, plugin_status_t::unloading);
 
-			// Drop the instance created by this failed attempt (and every
-			// object instance it published), checking both id and pointer.
+			// Drop the instance created by this failed attempt. Its object
+			// instances are owned through the instance and are released with
+			// it; the staging object parameters live in plugin_params_.
 			auto iit = plugin_insts_.find(_plugin_id);
 			if (iit != plugin_insts_.end()) {
-				auto inst = iit->second;
-				exit_func = std::move(inst->exit_func_);
-				for (auto& o : inst->objects_) {
-					auto oiit = object_insts_.find(o.first);
-					if (oiit != object_insts_.end() && oiit->second == o.second)
-						object_insts_.erase(oiit);
-				}
+				exit_func = std::move(iit->second->exit_func_);
 				plugin_insts_.erase(iit);
-			}
-
-			if (!_restore_paused) {
-				// A first-time init is rolled back completely: object
-				// parameters registered by it are dropped without firing
-				// uninstall notifications (they were never published).
-				for (auto& o : failed_objects) {
-					auto opit = object_params_.find(o.first);
-					if (opit != object_params_.end() && opit->second == o.second)
-						object_params_.erase(opit);
-				}
 			}
 		}
 
@@ -1484,24 +1437,16 @@ namespace internal {
 			return;
 
 		if (_restore_paused) {
-			// Resume failed: restore the paused registration. Object ids added
-			// by this attempt are dropped; ids that existed before the attempt
-			// get their original parameter objects back.
-			for (auto& o : failed_objects) {
-				if (_restore_objects.find(o.first) == _restore_objects.end())
-					object_params_.erase(o.first);
-			}
-			for (auto& o : _restore_objects) {
-				if (o.second)
-					object_params_[o.first] = o.second;
-			}
-
+			// Resume failed: restore the paused registration with the
+			// pre-attempt object parameters; the failed staging set is dropped.
 			auto pp = pit->second->copy();
 			pp->objects_ = _restore_objects;
 			pp->status_ = plugin_status_t::paused;
 			pit->second = pp;
 		}
 		else {
+			// First-time init failed: drop the whole registration. No uninstall
+			// notifications: the objects were never published.
 			__set_plugin_status_locked(_plugin_id, plugin_status_t::unloaded);
 			plugin_params_.erase(pit);
 		}
@@ -1706,16 +1651,18 @@ namespace internal {
 		}
 
 		std::lock_guard<std::mutex> locker(mtx_);
-		auto&params = plugin_params_[_plugin_id.to_string()];
+		auto pit = plugin_params_.find(_plugin_id);
+		if (pit == plugin_params_.end() || !pit->second)
+			return (MGEC__NOENT);
 
-		auto pp = params->copy();
+		auto pp = pit->second->copy();
 
 		pp->ifacelang_ = _info->ifacelang;
 		pp->builddate_ = _info->build_date ? mm_from(_info->build_date, _info->build_date_slen ) : "";
 		pp->buildtime_ = _info->build_time ? mm_from(_info->build_time, _info->build_time_slen ) : "";
 		pp->version_   = _info->version;
 		
-        params = pp;
+        pit->second = pp;
 		return 0;
 	}
 	
@@ -1767,7 +1714,6 @@ namespace internal {
 			objparam = std::make_shared<object_parameter>();
 			objparam->id_ = _object_id.to_string();
 			objparam->app_type_ = app_type;
-			object_params_.insert_or_assign(objparam->id_, objparam);
 
 			auto ppit = plugin_params_.find(_plugin_id);
 			if (ppit != plugin_params_.end()) {
@@ -1776,18 +1722,18 @@ namespace internal {
 				ppit->second = pluparam;
 			}
 
-			auto objinst = std::make_shared<__object_instance>();
-			objinst->id_ = _object_id.to_string();
-			object_insts_.insert_or_assign(objinst->id_, objinst);
-
+			// Object instances live in the plugin instance's own table: that
+			// table is the single index used to look up for creation and it is
+			// released together with the instance.
 			auto piit = plugin_insts_.find(_plugin_id);
 			if (piit != plugin_insts_.end()) {
+				auto objinst = std::make_shared<__object_instance>();
+				objinst->id_ = _object_id.to_string();
+				objinst->cfunc_		= _params->create_func;
+				objinst->dfunc_		= _params->destroy_func;
+				objinst->dylib_		= piit->second->dylib_;
 				piit->second->objects_.insert_or_assign(objinst->id_, objinst);
-				objinst->dylib_ = piit->second->dylib_;
 			}
-
-			objinst->cfunc_		= _params->create_func;
-			objinst->dfunc_		= _params->destroy_func;
 		}
 		catch (std::exception & ex) {
 			// Host-side bookkeeping only: what() is safe here.

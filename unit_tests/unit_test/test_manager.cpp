@@ -1895,3 +1895,54 @@ TEST_CASE("manager - re-registering an object id keeps parameter and factory con
 
     REQUIRE(mgr->unload("plug_r07") == 0);
 }
+
+// ---------------------------------------------------------------------------
+// R08: unload must release the object parameters whether or not a subscriber
+// exists for their application type.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("manager - unload releases object parameters without subscribers",
+          "[manager][unload][r08]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r08", good_plugin_init) == 0);
+
+    std::weak_ptr<mmp::object_parameter> weak;
+    int enumerated = 0;
+    mgr->foreach_all_object_parameter(test_factory::instance(),
+        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        {
+            ++enumerated;
+            weak = _op;
+        });
+    REQUIRE(enumerated == 1);
+    REQUIRE_FALSE(weak.expired());
+
+    REQUIRE(mgr->unload("plug_r08") == 0);
+    // No subscriber exists for "test.type": the parameter must still be freed.
+    REQUIRE(weak.expired());
+    REQUIRE(mgr->unload("plug_r08") == MGEC__NOENT);
+}
+
+TEST_CASE("manager - unload releases object parameters with subscribers",
+          "[manager][unload][r08]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r08s", good_plugin_init) == 0);
+
+    int uninstall_calls = 0;
+    mgr->register_uninstall_callback("caller", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&) { ++uninstall_calls; });
+
+    std::weak_ptr<mmp::object_parameter> weak;
+    mgr->foreach_all_object_parameter(test_factory::instance(),
+        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        {
+            weak = _op;
+        });
+    REQUIRE_FALSE(weak.expired());
+
+    REQUIRE(mgr->unload("plug_r08s") == 0);
+    REQUIRE(uninstall_calls == 1);
+    REQUIRE(weak.expired());
+}

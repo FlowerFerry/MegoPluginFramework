@@ -245,6 +245,16 @@ the resumed plugin no longer registers are removed from enumeration, loaded and
 uninstall notifications, and object creation, while re-registered ids always
 store the latest application type.
 
+Unloading a `paused` plugin still delivers one uninstall notification per
+registered object, releases the object parameters, and does not call `exit`
+again. Object-parameter cleanup does not depend on whether an uninstall
+subscriber is registered for the application type.
+
+The plugin initialization function must return `0` for success; any non-zero
+result (negative or positive) is a failure. `init_plugin`, `load_by_path` and
+`resume` preserve and return the original code, roll the registration back
+first-time or to `paused` on resume, and only `0` enters the success path.
+
 ## Version macros
 
 Defined in `mgpf/external/plugin.h`:
