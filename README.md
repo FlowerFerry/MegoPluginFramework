@@ -225,6 +225,12 @@ uninstall callback reports `MGEC__BUSY` and the notifications are delivered
 once. A `paused` plugin keeps its registration and reloads on `resume` or on
 the next `create_object`.
 
+`init_plugin` is first-time registration only: repeating an id that is already
+registered returns `MGEC__EXIST` and leaves the existing plugin untouched (use
+`resume` or `create_object` for a paused plugin). If a first initialization
+fails after registering objects, the registration is rolled back without
+uninstall notifications because those objects were never published.
+
 ## Version macros
 
 Defined in `mgpf/external/plugin.h`:

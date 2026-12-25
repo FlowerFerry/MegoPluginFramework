@@ -416,10 +416,10 @@ namespace internal {
 		inline void __set_plugin_status_locked(const mm::string_view& _plugin_id,
 			plugin_status_t _status);
 
-		//! @brief Remove every trace of a plugin whose initialization failed.
-		//!        Runs its exit callback (when already captured) and notifies
-		//!        the uninstall callbacks, like an unload; used only by the
-		//!        init cleanup path, where the plugin never reached loaded.
+		//! @brief Roll back every trace of a plugin whose initialization
+		//!        failed. Runs its exit callback (when already captured) but
+		//!        never fires uninstall notifications: the plugin never
+		//!        reached loaded, so its objects were never published.
 		inline void __abort_plugin(const mm::string_view& _plugin_id);
 
 		//! @brief Notify the uninstall callbacks of every object parameter and
@@ -519,30 +519,20 @@ namespace internal {
 
 	inline manager::errno_t manager::init_plugin(const mm::string & _plugin_id, mgpf_init_func_ptr _func)
 	{
-		// Claim the plugin id before running any plugin code: while the entry
-		// is loading, create/pause/unload/resume treat the plugin as not yet
-		// available or busy.
+		// Public init_plugin is first-time static registration only. While the
+		// entry is loading, create/pause/unload treat the plugin as not yet
+		// available or busy. An id that is already registered (loaded, paused
+		// or unloading) is rejected without touching the existing plugin;
+		// resuming a paused plugin goes through resume()/create_object().
 		{
 			std::lock_guard<std::mutex> lock(mtx_);
-			auto it = plugin_params_.find(_plugin_id);
-			if (it == plugin_params_.end()) {
-				auto pp = std::make_shared<plugin_parameter>();
-				pp->status_ = plugin_status_t::loading;
-				pp->id_ = _plugin_id;
-				plugin_params_.emplace(_plugin_id.to_large(), pp);
-			}
-			else if (it->second->status_ == plugin_status_t::paused) {
-				__set_plugin_status_locked(_plugin_id, plugin_status_t::loading);
-			}
-			else if (it->second->status_ == plugin_status_t::loading ||
-			         it->second->status_ == plugin_status_t::pausing ||
-			         it->second->status_ == plugin_status_t::unloading) {
-				return (MGEC__BUSY);
-			}
-			else {
-				// Already registered (loaded or unloaded).
+			if (plugin_params_.find(_plugin_id) != plugin_params_.end())
 				return (MGEC__EXIST);
-			}
+
+			auto pp = std::make_shared<plugin_parameter>();
+			pp->status_ = plugin_status_t::loading;
+			pp->id_ = _plugin_id;
+			plugin_params_.emplace(_plugin_id.to_large(), pp);
 		}
 		return __initialize_plugin(_plugin_id, _func);
 	}
@@ -1390,7 +1380,6 @@ namespace internal {
 
 	inline void manager::__abort_plugin(const mm::string_view& _plugin_id)
 	{
-		plugin_parameter::objects_t objParams;
 		std::function<mgpf_exit_func_t> exit_func;
 
 		{
@@ -1399,7 +1388,9 @@ namespace internal {
 			if (pit == plugin_params_.end())
 				return;
 
-			objParams = pit->second->objects_;
+			// Initialization never published this plugin: roll back everything
+			// recorded during the failed attempt without firing uninstall
+			// notifications for objects the host never saw loaded.
 			__set_plugin_status_locked(_plugin_id, plugin_status_t::unloading);
 
 			auto iit = plugin_insts_.find(_plugin_id);
@@ -1413,6 +1404,12 @@ namespace internal {
 				}
 				plugin_insts_.erase(iit);
 			}
+
+			for (auto& o : pit->second->objects_) {
+				auto opit = object_params_.find(o.first);
+				if (opit != object_params_.end() && opit->second == o.second)
+					object_params_.erase(opit);
+			}
 		}
 
 		if (exit_func) {
@@ -1424,8 +1421,6 @@ namespace internal {
 					"Plugin exit callback threw an exception; plugin id(%s)", _plugin_id.data()));
 			}
 		}
-
-		__notify_uninstall(_plugin_id, objParams);
 
 		std::lock_guard<std::mutex> lock(mtx_);
 		auto pit = plugin_params_.find(_plugin_id);
