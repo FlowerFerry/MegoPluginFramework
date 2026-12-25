@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -1334,4 +1336,366 @@ TEST_CASE("manager - destroy callback throwing during create cleanup is caught",
     REQUIRE(logs.find("Plugin destroy callback threw") != std::string::npos);
 
     REQUIRE(mgr->unload("plug_tc") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// R02: a shared_ptr construction failure (control block allocation) must not
+// destroy the adapter twice. Every failure path below must destroy the source
+// object exactly once.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int         g_r02_created         = 0;
+int         g_r02_destroyed       = 0;
+int         g_r02_adapt_created   = 0;
+int         g_r02_adapt_destroyed = 0;
+const void* g_r02_deleted         = nullptr;
+
+struct r02_object
+{
+    mgpf_plugin_t base;
+};
+
+void* r02_create_func(mgpf_obj_params* _params, mmint_t _stsize)
+{
+    if (!_params || _stsize < (mmint_t)sizeof(mgpf_obj_params_t))
+        return nullptr;
+
+    auto* obj = new r02_object();
+    obj->base.object = obj;
+
+    MemeInteger_t ec = _params->preproc(&obj->base, sizeof(r02_object),
+                                        (const MemeByte_t*)"test.type", 9);
+    if (ec) {
+        delete obj;
+        return nullptr;
+    }
+
+    ++g_r02_created;
+    return obj;
+}
+
+MemeInteger_t r02_destroy_func(void* _p)
+{
+    ++g_r02_destroyed;
+    delete static_cast<r02_object*>(_p);
+    return 0;
+}
+
+struct r02_helper
+{
+    static void* create_func(mgpf_obj_params* _p, mmint_t _s) { return r02_create_func(_p, _s); }
+    static MemeInteger_t destroy_func(void* _p) { return r02_destroy_func(_p); }
+};
+
+MemeInteger_t r02_plugin_init(const mgpf_init_params* _params, mmint_t _stsize,
+                              mgpf_exit_func_ptr* _out)
+{
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+    auto ec = reg.init();
+    if (ec) return ec;
+    ec = reg.register_object<r02_helper>("r02.object", (const MemeByte_t*)"test.type", 9);
+    if (ec) return ec;
+    *_out = test_exit_func;
+    return 0;
+}
+
+struct r02_adapter : public mmp::iplugin
+{
+    MGPF_ADAPTERCLASS_MEMBER(r02_adapter, r02_object)
+};
+
+// destroy_adapt() frees each adapter at most once per test step. The R02 defect
+// destroys the same adapter twice; a real second delete would corrupt the heap
+// before the count could be checked.
+struct r02_factory : public mmp::object_adapter<r02_adapter, r02_object>
+{
+    memepp::string app_type() const override { return "test.type"; }
+
+    mmp::iplugin* create_adapt(void* _object,
+                               const std::function<mgpf_destroy_func_t>& _dfp) override
+    {
+        auto* adapter = new r02_adapter(static_cast<r02_object*>(_object), _dfp);
+        ++g_r02_adapt_created;
+        return adapter;
+    }
+
+    MemeInteger_t destroy_adapt(mmp::iplugin* _p) override
+    {
+        if (!_p)
+            return 0;
+
+        ++g_r02_adapt_destroyed;
+        if ((const void*)_p == g_r02_deleted)
+            return 0;   // duplicate destroy: count it, but never free twice
+
+        g_r02_deleted = (const void*)_p;
+        return mmp::iobject_adapter::destroy_adapt(_p);
+    }
+
+    static r02_factory& instance()
+    {
+        static r02_factory f;
+        return f;
+    }
+};
+
+// create_adapt() fails while the plugin object already exists.
+struct r02_throwing_factory : public mmp::object_adapter<r02_adapter, r02_object>
+{
+    memepp::string app_type() const override { return "test.type"; }
+
+    mmp::iplugin* create_adapt(void*, const std::function<mgpf_destroy_func_t>&) override
+    {
+        throw std::bad_alloc();
+    }
+
+    static r02_throwing_factory& instance()
+    {
+        static r02_throwing_factory f;
+        return f;
+    }
+};
+
+// Returns a plugin object that is not an r02_adapter, so the manager's
+// dynamic_cast fails after create_adapt() succeeded.
+struct r02_foreign_plugin : public mmp::iplugin
+{
+    r02_foreign_plugin(void* _obj, const std::function<mgpf_destroy_func_t>& _fn)
+        : obj_(_obj), fn_(_fn)
+    {
+    }
+
+    ~r02_foreign_plugin() override
+    {
+        if (fn_)
+            fn_(obj_);
+    }
+
+    void* obj_;
+    std::function<mgpf_destroy_func_t> fn_;
+};
+
+struct r02_mismatch_factory : public mmp::object_adapter<r02_adapter, r02_object>
+{
+    memepp::string app_type() const override { return "test.type"; }
+
+    mmp::iplugin* create_adapt(void* _object,
+                               const std::function<mgpf_destroy_func_t>& _dfp) override
+    {
+        return new r02_foreign_plugin(_object, _dfp);
+    }
+
+    static r02_mismatch_factory& instance()
+    {
+        static r02_mismatch_factory f;
+        return f;
+    }
+};
+
+void r02_reset_counters()
+{
+    g_r02_created         = 0;
+    g_r02_destroyed       = 0;
+    g_r02_adapt_created   = 0;
+    g_r02_adapt_destroyed = 0;
+    g_r02_deleted         = nullptr;
+}
+
+// Single-shot allocation failure injector: while armed, the N-th allocation
+// throws std::bad_alloc and the injector disarms itself.
+int  g_alloc_counter = 0;
+int  g_alloc_fail_at = -1;
+bool g_alloc_armed   = false;
+
+void* r02_inject_alloc(std::size_t _size)
+{
+    if (g_alloc_armed && g_alloc_counter++ == g_alloc_fail_at)
+    {
+        g_alloc_armed = false;
+        throw std::bad_alloc();
+    }
+
+    if (void* p = std::malloc(_size ? _size : 1))
+        return p;
+
+    throw std::bad_alloc();
+}
+
+} // namespace
+
+void* operator new(std::size_t _size) { return r02_inject_alloc(_size); }
+void* operator new[](std::size_t _size) { return r02_inject_alloc(_size); }
+void  operator delete(void* _p) noexcept { std::free(_p); }
+void  operator delete[](void* _p) noexcept { std::free(_p); }
+void  operator delete(void* _p, std::size_t) noexcept { std::free(_p); }
+void  operator delete[](void* _p, std::size_t) noexcept { std::free(_p); }
+
+TEST_CASE("manager - an exception from create_adapt destroys the object once", "[manager][create]")
+{
+    r02_reset_counters();
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r02", r02_plugin_init) == 0);
+
+    mmp::app_service_adapter app;
+
+    bool thrown = false;
+    try {
+        mgr->create_object("r02.object", "plug_r02", app, r02_throwing_factory::instance());
+    }
+    catch (const std::bad_alloc&) {
+        thrown = true;
+    }
+
+    REQUIRE(thrown);
+    REQUIRE(g_r02_created == 1);
+    REQUIRE(g_r02_destroyed == 1);
+    REQUIRE(g_r02_adapt_destroyed == 0);
+
+    REQUIRE(mgr->unload("plug_r02") == 0);
+}
+
+TEST_CASE("manager - a failed adapter dynamic_cast destroys the object once", "[manager][create]")
+{
+    r02_reset_counters();
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r02", r02_plugin_init) == 0);
+
+    mmp::app_service_adapter app;
+
+    auto [obj, ec] = mgr->create_object("r02.object", "plug_r02", app,
+                                        r02_mismatch_factory::instance());
+
+    REQUIRE(ec < 0);
+    REQUIRE(obj == nullptr);
+    REQUIRE(g_r02_created == 1);
+    REQUIRE(g_r02_destroyed == 1);
+
+    REQUIRE(mgr->unload("plug_r02") == 0);
+}
+
+TEST_CASE("manager - a normally released object is destroyed once", "[manager][create]")
+{
+    r02_reset_counters();
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r02", r02_plugin_init) == 0);
+
+    mmp::app_service_adapter app;
+
+    auto [obj, ec] = mgr->create_object("r02.object", "plug_r02", app, r02_factory::instance());
+    REQUIRE(ec == 0);
+    REQUIRE(obj != nullptr);
+    REQUIRE(g_r02_created == 1);
+    REQUIRE(g_r02_destroyed == 0);
+    REQUIRE(g_r02_adapt_destroyed == 0);
+
+    obj.reset();
+
+    REQUIRE(g_r02_destroyed == 1);
+    REQUIRE(g_r02_adapt_destroyed == 1);
+
+    REQUIRE(mgr->unload("plug_r02") == 0);
+}
+
+TEST_CASE("manager - every allocation failure during create_object destroys the object once",
+          "[manager][create]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r02", r02_plugin_init) == 0);
+
+    mmp::app_service_adapter app;
+
+    int seen_before_object  = 0;   // allocation failed before the plugin object existed
+    int seen_before_adapter = 0;   // plugin object existed, adapter not yet built
+    int seen_after_adapter  = 0;   // adapter built; the shared_ptr control block was next
+    int seen_success        = 0;
+
+    for (int fail_at = 0; fail_at < 64; ++fail_at)
+    {
+        r02_reset_counters();
+
+        g_alloc_counter = 0;
+        g_alloc_fail_at = fail_at;
+        g_alloc_armed   = true;
+
+        std::shared_ptr<r02_adapter> obj;
+        mmp::manager::errno_t ec = 0;
+        bool threw = false;
+
+        try {
+            std::tie(obj, ec) = mgr->create_object("r02.object", "plug_r02", app,
+                                                   r02_factory::instance());
+        }
+        catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        g_alloc_armed = false;
+
+        const bool handed_out = (obj != nullptr);
+        if (obj)
+            obj.reset();   // include the release of a handed out object in the counts
+
+        // R02: no matter where the allocation failed, the source object is
+        // destroyed exactly once and the adapter is destroyed exactly once.
+        REQUIRE(g_r02_destroyed == g_r02_created);
+        REQUIRE(g_r02_adapt_destroyed == g_r02_adapt_created);
+
+        if (!threw && ec == 0)
+        {
+            REQUIRE(handed_out);
+            ++seen_success;
+            break;
+        }
+
+        REQUIRE_FALSE(handed_out);
+
+        if (g_r02_created == 0)
+            ++seen_before_object;
+        else if (g_r02_adapt_created == 0)
+            ++seen_before_adapter;
+        else
+            ++seen_after_adapter;
+    }
+
+    // The sweep must reach every phase, otherwise the injector is not wired
+    // into the allocator the manager uses.
+    REQUIRE(seen_before_object  > 0);
+    REQUIRE(seen_before_adapter > 0);
+    REQUIRE(seen_after_adapter  > 0);
+    REQUIRE(seen_success == 1);
+
+    REQUIRE(mgr->unload("plug_r02") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// R03: a re-entrant unload from an uninstall callback must be rejected, the
+// unload notification must be delivered exactly once.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("manager - a re-entrant unload from an uninstall callback is rejected",
+          "[manager][unload][callback][r03]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_re", good_plugin_init) == 0);
+
+    int callback_calls = 0;
+    int reentry_guard = 0;
+    mmp::manager::errno_t inner_ec = 0;
+
+    mgr->register_uninstall_callback("caller", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&)
+        {
+            ++callback_calls;
+            if (reentry_guard++ == 0)
+                inner_ec = mgr->unload("plug_re");
+        });
+
+    REQUIRE(mgr->unload("plug_re") == 0);
+    REQUIRE(callback_calls == 1);
+    REQUIRE(inner_ec == MGEC__BUSY);
+    REQUIRE(mgr->unload("plug_re") == MGEC__NOENT);
 }

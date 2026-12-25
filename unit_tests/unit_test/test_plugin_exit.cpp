@@ -100,6 +100,20 @@ struct skip_env_reset
     ~skip_env_reset() { set_skip_second_object(""); }
 };
 
+// The plugin DLL increments its exit counter at the top of the exit callback,
+// before sleeping: observing the counter proves the callback has been entered.
+bool wait_until_exit_entered(plugin_probe& _probe, int _at_least)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (_probe.exit_count() >= _at_least)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
 } // namespace
 
 TEST_CASE("manager - unload invokes the plugin exit function once", "[manager][exit]")
@@ -341,4 +355,139 @@ TEST_CASE("manager - failing dynamic init does not log bad_function_call", "[man
 
     REQUIRE(ec < 0);
     REQUIRE(logs.find("bad_function_call") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// R03: pause / unload / resume lifecycle mutual exclusion
+// ---------------------------------------------------------------------------
+
+TEST_CASE("manager - a second try_pause reports busy while the exit callback runs",
+          "[manager][pause][unload][r03]")
+{
+    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "600");
+
+    plugin_probe probe;
+    REQUIRE(probe.open());
+    REQUIRE(probe.exit_reset() == 0);
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+
+    mmp::manager::errno_t first_ec = -999;
+    std::thread pauser([&] { first_ec = mgr->try_pause("dynplug"); });
+
+    const bool entered = wait_until_exit_entered(probe, 1);
+    auto second_ec = entered ? mgr->try_pause("dynplug") : mmp::manager::errno_t(-999);
+
+    pauser.join();
+    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "");
+
+    REQUIRE(entered);
+    REQUIRE(first_ec == 0);
+    // The first pause is still tearing the instance down: a concurrent pause
+    // must report BUSY and the exit callback must have run exactly once.
+    CHECK(second_ec == MGEC__BUSY);
+    CHECK(probe.exit_count() == 1);
+
+    // Once the pause has finished, the paused plugin resumes and unloads.
+    REQUIRE(mgr->resume("dynplug") == 0);
+    REQUIRE(mgr->unload("dynplug") == 0);
+    REQUIRE(probe.exit_count() == 2);
+}
+
+TEST_CASE("manager - resume and unload report busy while the exit callback runs",
+          "[manager][pause][unload][r03]")
+{
+    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "600");
+
+    plugin_probe probe;
+    REQUIRE(probe.open());
+    REQUIRE(probe.exit_reset() == 0);
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+
+    mmp::manager::errno_t pause_ec = -999;
+    std::thread pauser([&] { pause_ec = mgr->try_pause("dynplug"); });
+
+    const bool entered = wait_until_exit_entered(probe, 1);
+
+    auto resume_ec = entered ? mgr->resume("dynplug") : mmp::manager::errno_t(-999);
+    auto unload_ec = entered ? mgr->unload("dynplug") : mmp::manager::errno_t(-999);
+
+    mmp::app_service_adapter app;
+    shrink_factory& factory = shrink_factory::instance();
+    long create_ec = -999;
+    if (entered) {
+        auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+        create_ec = (long)ec;
+    }
+
+    pauser.join();
+    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "");
+
+    REQUIRE(entered);
+    REQUIRE(pause_ec == 0);
+    // While the exit callback runs the plugin is pausing: resume, unload and
+    // create must all be rejected or report busy.
+    CHECK(resume_ec == MGEC__BUSY);
+    CHECK(unload_ec == MGEC__BUSY);
+    CHECK(create_ec < 0);
+    CHECK(probe.exit_count() == 1);
+
+    // The concurrent calls changed nothing: the paused plugin still unloads.
+    REQUIRE(mgr->unload("dynplug") == 0);
+    REQUIRE(mgr->unload("dynplug") == MGEC__NOENT);
+}
+
+TEST_CASE("manager - create_object during uninstall callbacks is rejected",
+          "[manager][unload][create][r03]")
+{
+    plugin_probe probe;
+    REQUIRE(probe.open());
+    REQUIRE(probe.exit_reset() == 0);
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+
+    mmp::app_service_adapter app;
+    shrink_factory& factory = shrink_factory::instance();
+
+    int callback_calls = 0;
+    int reentry_created = 0;
+    int reentry_rejected = 0;
+    std::shared_ptr<shrink_adapter> held;
+
+    mgr->register_uninstall_callback("caller", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&)
+        {
+            ++callback_calls;
+
+            auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+            if (ec == 0) {
+                ++reentry_created;
+                if (obj)
+                    held = obj;
+            }
+            else {
+                ++reentry_rejected;
+            }
+        });
+
+    REQUIRE(mgr->unload("dynplug") == 0);
+
+    // One notification per object, both attempted creates are refused: the
+    // plugin is unloading for the whole unload call.
+    REQUIRE(callback_calls == 2);
+    REQUIRE(reentry_created == 0);
+    REQUIRE(reentry_rejected == 2);
+    REQUIRE(held == nullptr);
+    REQUIRE(probe.exit_count() == 1);
+
+    // The unload is complete: no instance survives and the plugin is gone.
+    REQUIRE(mgr->unload("dynplug") == MGEC__NOENT);
+
+    auto [late_obj, late_ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+    REQUIRE(late_ec < 0);
+    REQUIRE(late_obj == nullptr);
 }

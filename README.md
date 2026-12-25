@@ -207,6 +207,24 @@ is NUL-terminated.
 - Registration and object creation may be called from different threads; the
   manager serializes them internally.
 
+`create_object`, `resume`, `try_pause` and `unload` observe a per-plugin
+lifecycle state:
+
+| State | `create_object` | `resume` | `unload` |
+| --- | --- | --- | --- |
+| `loading` | rejected | `MGEC__BUSY` | `MGEC__BUSY` |
+| `loaded` | allowed | 0 (already loaded) | allowed |
+| `pausing` | rejected | `MGEC__BUSY` | `MGEC__BUSY` |
+| `paused` | triggers `resume` | allowed | allowed |
+| `unloading` | rejected | `MGEC__BUSY` | `MGEC__BUSY` |
+
+The `exit` callback runs with the manager lock released while the state is
+`pausing` or `unloading`. `unloading` is kept until every cleanup step,
+including the uninstall callbacks, has finished: a re-entrant `unload` from an
+uninstall callback reports `MGEC__BUSY` and the notifications are delivered
+once. A `paused` plugin keeps its registration and reloads on `resume` or on
+the next `create_object`.
+
 ## Version macros
 
 Defined in `mgpf/external/plugin.h`:

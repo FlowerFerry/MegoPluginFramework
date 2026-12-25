@@ -231,6 +231,8 @@ namespace internal {
 		unknown,
 		loading,
 		loaded,
+		pausing,
+		paused,
 		unloading,
 		unloaded
 	};
@@ -409,14 +411,42 @@ namespace internal {
 
 		inline errno_t __remove_plugin(const mm::string_view& _plugin_id);
 
+		//! @brief Publish a new plugin status under mtx_ (copy-on-write).
+		//! @pre The caller owns mtx_.
+		inline void __set_plugin_status_locked(const mm::string_view& _plugin_id,
+			plugin_status_t _status);
+
+		//! @brief Remove every trace of a plugin whose initialization failed.
+		//!        Runs its exit callback (when already captured) and notifies
+		//!        the uninstall callbacks, like an unload; used only by the
+		//!        init cleanup path, where the plugin never reached loaded.
+		inline void __abort_plugin(const mm::string_view& _plugin_id);
+
+		//! @brief Notify the uninstall callbacks of every object parameter and
+		//!        drop those parameters. mtx_ is not held across callbacks.
+		inline void __notify_uninstall(const mm::string_view& _plugin_id,
+			const plugin_parameter::objects_t& _objects);
+
+		//! @brief Run the plugin initialization protocol for a plugin whose
+		//!        parameter entry is already in the loading state.
+		//! @pre mtx_ is not held; the caller owns the loading state so no other
+		//!      lifecycle operation can enter for this plugin.
+		inline errno_t __initialize_plugin(const mm::string& _plugin_id,
+			mgpf_init_func_ptr _func);
+
 		//! @brief Tear down one instance: run its exit callback, drop its
-		//!        objects and the instance itself, then re-open the create gate.
+		//!        objects and the instance itself, then publish the final
+		//!        status (paused for a pause, unloading for an unload).
+		//!        The in-progress status (pausing/unloading) is published
+		//!        before the exit callback runs, so concurrent create, resume,
+		//!        pause and unload calls observe it.
 		//! @pre _locker owns mtx_; _inst is the entry stored in plugin_insts_
-		//!      under _id.
+		//!      under _id and the plugin is in the loaded state.
 		//! @return true when the instance was idle and has been torn down. The
 		//!         lock is never held when this function returns.
 		inline bool __teardown_instance(std::unique_lock<std::mutex>& _locker,
-			const mm::string_view& _id, const __plugin_instance_ptr& _inst);
+			const mm::string_view& _id, const __plugin_instance_ptr& _inst,
+			plugin_status_t _final_status);
 
         object_param_ptr __find_object_param_sync(
 			const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id);
@@ -489,24 +519,41 @@ namespace internal {
 
 	inline manager::errno_t manager::init_plugin(const mm::string & _plugin_id, mgpf_init_func_ptr _func)
 	{
-		do {
-			std::unique_lock<std::mutex> locker(mtx_);
+		// Claim the plugin id before running any plugin code: while the entry
+		// is loading, create/pause/unload/resume treat the plugin as not yet
+		// available or busy.
+		{
+			std::lock_guard<std::mutex> lock(mtx_);
 			auto it = plugin_params_.find(_plugin_id);
-			if (it == plugin_params_.end())
-			{
+			if (it == plugin_params_.end()) {
 				auto pp = std::make_shared<plugin_parameter>();
 				pp->status_ = plugin_status_t::loading;
 				pp->id_ = _plugin_id;
 				plugin_params_.emplace(_plugin_id.to_large(), pp);
 			}
-			
-		} while (0);
+			else if (it->second->status_ == plugin_status_t::paused) {
+				__set_plugin_status_locked(_plugin_id, plugin_status_t::loading);
+			}
+			else if (it->second->status_ == plugin_status_t::loading ||
+			         it->second->status_ == plugin_status_t::pausing ||
+			         it->second->status_ == plugin_status_t::unloading) {
+				return (MGEC__BUSY);
+			}
+			else {
+				// Already registered (loaded or unloaded).
+				return (MGEC__EXIST);
+			}
+		}
+		return __initialize_plugin(_plugin_id, _func);
+	}
 
+	inline manager::errno_t manager::__initialize_plugin(const mm::string & _plugin_id, mgpf_init_func_ptr _func)
+	{
 		auto errorCleanup = mg::util::scope_cleanup__create(
 			[w = weak_from_this(), &_plugin_id] {
 				// Do not touch this if the manager was released by a callback.
 				if (auto self = w.lock())
-					self->__remove_plugin(_plugin_id);
+					self->__abort_plugin(_plugin_id);
 			});
 		
 		do {
@@ -634,17 +681,33 @@ namespace internal {
 
 	inline manager::errno_t manager::load_by_path(const mm::string & _plugin_id, const mm::string & _path)
 	{
-		do {
-			std::unique_lock<std::mutex> locker(mtx_);
+		// Reserve the plugin id atomically: the loading entry blocks
+		// create/pause/unload/resume while the module is being loaded.
+		{
+			std::lock_guard<std::mutex> lock(mtx_);
 			auto it = plugin_params_.find(_plugin_id);
-			if (it == plugin_params_.end())
-				break;
+			if (it != plugin_params_.end()) {
+				__log(mgpf_loglvl_warning, mm::c_format(256,
+					"Register the same ID(%s) repeatedly", _plugin_id.data()));
+				return (MGEC__EXIST);
+			}
 
-			locker.unlock();
-			__log(mgpf_loglvl_warning, mm::c_format(256,
-				"Register the same ID(%s) repeatedly", _plugin_id.data()));
-			return (MGEC__EXIST);
-		} while (0);
+			auto pp = std::make_shared<plugin_parameter>();
+			pp->status_ = plugin_status_t::loading;
+			pp->id_ = _plugin_id;
+			pp->path_ = _path;
+			plugin_params_.emplace(_plugin_id.to_large(), pp);
+		}
+
+		auto reserveCleanup = mg::util::scope_cleanup__create([&] {
+			// Drop only the reservation made above: a successful init publishes
+			// loaded, and a failed init already removed the entry itself.
+			std::lock_guard<std::mutex> lock(mtx_);
+			auto it = plugin_params_.find(_plugin_id);
+			if (it != plugin_params_.end() &&
+				it->second->status_ == plugin_status_t::loading)
+				plugin_params_.erase(it);
+		});
 
 		mm::string err;
 		auto dylib = mg::os::dynamic_library::load(_path, err, true);
@@ -663,33 +726,32 @@ namespace internal {
 			return -1;
 		}
 
-		std::unique_lock<std::mutex> locker(mtx_);
 		auto pi = std::make_shared<__plugin_instance>();
 		pi->id_    = _plugin_id;
 		pi->dylib_ = dylib;
-		plugin_insts_.insert(std::make_pair(pi->id_, pi));
-		locker.unlock();
-		auto pluginInstCleanup = mg::util::scope_cleanup__create([&] 
 		{
-			locker.lock();
-			plugin_insts_.erase(_plugin_id);
+			std::lock_guard<std::mutex> lock(mtx_);
+			if (!plugin_insts_.emplace(pi->id_, pi).second)
+				return (MGEC__EXIST);
+		}
+
+		auto pluginInstCleanup = mg::util::scope_cleanup__create([&] {
+			// Remove only the instance created here.
+			std::lock_guard<std::mutex> lock(mtx_);
+			auto inst_it = plugin_insts_.find(_plugin_id);
+			if (inst_it != plugin_insts_.end() && inst_it->second == pi)
+				plugin_insts_.erase(inst_it);
 		});
 
-		auto ret = init_plugin(_plugin_id, func);
-		if ( ret < 0 ) {
+		auto ret = __initialize_plugin(_plugin_id, func);
+		if (ret < 0) {
 			__log(mgpf_loglvl_error, mm::c_format(256,
 				"Initialize plugin error. file(%s)", _path.data()));
 			return ret;
 		}
 
 		pluginInstCleanup.cancel();
-
-		locker.lock();
-		auto& params = plugin_params_[_plugin_id];
-		auto pp = params->copy();
-        pp->path_ = _path;
-        params = pp;
-		
+		reserveCleanup.cancel();
 		return 0;
 	}
 	
@@ -719,14 +781,31 @@ namespace internal {
 	inline manager::errno_t manager::resume(plugin_id_view_t _id)
 	{
         std::unique_lock<std::mutex> locker(mtx_);
-        auto iit = plugin_insts_.find(_id);
-		if (iit != plugin_insts_.end())
-			return 0;
         auto pit = plugin_params_.find(_id);
         if (pit == plugin_params_.end())
             return (MGEC__NOENT);
+
+        const auto status = pit->second->status_;
+        if (status == plugin_status_t::loaded)
+            return 0;   // already loaded
+        if (status != plugin_status_t::paused)
+            return (MGEC__BUSY);   // loading / pausing / unloading
+
+        // Claim the resume before releasing the lock: concurrent resume, pause,
+        // unload and create_object now observe `loading` (busy / rejected).
+        __set_plugin_status_locked(_id, plugin_status_t::loading);
         auto params = pit->second;
         locker.unlock();
+
+        // Undo the claim when the module cannot be loaded: the plugin stays
+        // registered and paused, so a later attempt can retry.
+        auto restorePaused = [&] {
+            std::lock_guard<std::mutex> lock(mtx_);
+            auto pit2 = plugin_params_.find(_id);
+            if (pit2 != plugin_params_.end() &&
+                pit2->second->status_ == plugin_status_t::loading)
+                __set_plugin_status_locked(_id, plugin_status_t::paused);
+        };
 		
         mm::string err;
         auto dylib = mg::os::dynamic_library::load(params->path_, err, true);
@@ -734,6 +813,7 @@ namespace internal {
             __log(mgpf_loglvl_error, mm::c_format(256,
                 "Load dynamic library failed, msg(%s), file path(%s)",
                 err.data(), params->path_.data()));
+            restorePaused();
             return (MGEC__NOENT);
         }
 		
@@ -742,6 +822,7 @@ namespace internal {
             __log(mgpf_loglvl_error, mm::c_format(256,
                 "Dynamic library without the necessary initialization function; "
                 "file(%s)", params->path_.data()));
+            restorePaused();
             return (MGEC__NOENT);
         }
 		
@@ -754,13 +835,20 @@ namespace internal {
             // same mutex, so publishing the new instance must hold it too.
             std::lock_guard<std::mutex> lock(mtx_);
 
-            if (plugin_insts_.find(pi->id_) != plugin_insts_.end()) {
-                // Another thread resumed the same plugin first.
-                return 0;
-            }
-            if (plugin_params_.find(_id) == plugin_params_.end()) {
+            auto pit2 = plugin_params_.find(_id);
+            if (pit2 == plugin_params_.end()) {
                 // The plugin was unloaded while the library was loading.
                 return (MGEC__NOENT);
+            }
+            if (pit2->second->status_ != plugin_status_t::loading) {
+                // Defensive: another lifecycle state change cannot happen while
+                // loading is owned, but never publish over it if it does.
+                return (MGEC__BUSY);
+            }
+            if (plugin_insts_.find(pi->id_) != plugin_insts_.end()) {
+                // Stale instance: do not replace it, release the claim.
+                __set_plugin_status_locked(_id, plugin_status_t::paused);
+                return (MGEC__BUSY);
             }
 
             plugin_insts_.insert(std::make_pair(pi->id_, pi));
@@ -768,15 +856,15 @@ namespace internal {
 
         auto pluginInstCleanup = mg::util::scope_cleanup__create([&]
         {
-            // Remove only the instance created here: a concurrent resume may
-            // have replaced the entry.
+            // Remove only the instance created here: init cleanup may already
+            // have erased it.
             std::lock_guard<std::mutex> lock(mtx_);
             auto inst_it = plugin_insts_.find(_id);
             if (inst_it != plugin_insts_.end() && inst_it->second == pi)
                 plugin_insts_.erase(inst_it);
         });
 
-        auto ret = init_plugin(pi->id_, func);
+        auto ret = __initialize_plugin(pi->id_, func);
         if (ret < 0) {
             __log(mgpf_loglvl_error, mm::c_format(256,
                 "Initialize plugin error. file(%s)", params->path_.data()));
@@ -788,31 +876,31 @@ namespace internal {
 	}
 	
 	inline bool manager::__teardown_instance(std::unique_lock<std::mutex>& _locker,
-		const mm::string_view& _id, const __plugin_instance_ptr& _inst)
+		const mm::string_view& _id, const __plugin_instance_ptr& _inst,
+		plugin_status_t _final_status)
 	{
-		// The idle decision, the create gate and the exit callback hand-off all
-		// happen under the same lock acquisition: create_object_ptr checks the
-		// status and increments the ref count under this mutex.
+		// The idle decision and the create gate share one lock acquisition:
+		// create_object_ptr checks the status and increments the ref count
+		// under this mutex.
 		const bool idle = _inst->ref_counter_.is_meet(_locker);
-		if (idle) {
-			auto ppit = plugin_params_.find(_id);
-			if (ppit != plugin_params_.end()) {
-				auto params_copy = ppit->second->copy();
-				params_copy->status_ = plugin_status_t::unloading;
-				ppit->second = params_copy;
-			}
+		if (!idle) {
+			_locker.unlock();
+			return false;
 		}
+
+		// Close the create gate for the whole teardown: pausing blocks
+		// create/resume/unload until the final state is published; unloading
+		// keeps blocking create/resume/unload until the unload completes.
+		__set_plugin_status_locked(_id,
+			_final_status == plugin_status_t::paused
+				? plugin_status_t::pausing
+				: plugin_status_t::unloading);
 
 		// Move the exit function out first: the instance destructor must not
 		// invoke it a second time when the last reference goes away.
-		std::function<mgpf_exit_func_t> exit_func;
-		if (idle)
-			exit_func = std::move(_inst->exit_func_);
+		std::function<mgpf_exit_func_t> exit_func = std::move(_inst->exit_func_);
 
 		_locker.unlock();
-
-		if (!idle)
-			return false;
 
 		try {
 			auto ret = exit_func ? exit_func() : 0;
@@ -820,26 +908,6 @@ namespace internal {
 				__log(mgpf_loglvl_error, mm::c_format(256,
 					"Plugin exit failed; plugin id(%s)", _id.data()));
 			}
-
-			_locker.lock();
-			for (auto& o : _inst->objects_) {
-				auto oiit = object_insts_.find(o.first);
-				if (oiit != object_insts_.end()) {
-					if (oiit->second == o.second)
-						object_insts_.erase(oiit);
-				}
-			}
-			plugin_insts_.erase(_id);
-
-			// Re-open the gate: with no instance left, create_object_ptr
-			// resumes the plugin on demand.
-			auto gate_it = plugin_params_.find(_id);
-			if (gate_it != plugin_params_.end()) {
-				auto params_copy = gate_it->second->copy();
-				params_copy->status_ = plugin_status_t::loaded;
-				gate_it->second = params_copy;
-			}
-			_locker.unlock();
 		}
 		catch (...) {
 			// The exit callback lives in the plugin module: its exception text
@@ -847,17 +915,24 @@ namespace internal {
 			// Report the host-owned identifier only.
 			__log(mgpf_loglvl_error, mm::c_format(256,
 				"Plugin exit callback threw an exception; plugin id(%s)", _id.data()));
-
-			if (!_locker.owns_lock())
-				_locker.lock();
-			auto gate_it = plugin_params_.find(_id);
-			if (gate_it != plugin_params_.end()) {
-				auto params_copy = gate_it->second->copy();
-				params_copy->status_ = plugin_status_t::loaded;
-				gate_it->second = params_copy;
-			}
-			_locker.unlock();
 		}
+
+		_locker.lock();
+
+		// Re-lock and verify both the plugin id and the instance pointer: only
+		// the instance this call started with may be erased.
+		auto iit = plugin_insts_.find(_id);
+		if (iit != plugin_insts_.end() && iit->second == _inst) {
+			for (auto& o : _inst->objects_) {
+				auto oiit = object_insts_.find(o.first);
+				if (oiit != object_insts_.end() && oiit->second == o.second)
+					object_insts_.erase(oiit);
+			}
+			plugin_insts_.erase(iit);
+		}
+
+		__set_plugin_status_locked(_id, _final_status);
+		_locker.unlock();
 		return true;
 	}
 
@@ -874,19 +949,23 @@ namespace internal {
 				continue;
 			}
 
-			// Take the idle decision, close the create gate and move the exit
-			// function out under one lock acquisition: create_object_ptr checks
-			// the status and increments the ref count under the same mutex.
+			// Re-check under the lock: the snapshot may be stale (paused or
+			// unloaded meanwhile) or the plugin may be in another lifecycle
+			// operation. A non-idle plugin is skipped, never reported busy.
 			locker.lock();
-
 			auto current = plugin_insts_.find(it.first);
-			if (current == plugin_insts_.end() || current->second != it.second) {
-				// The snapshot is stale (paused or unloaded meanwhile).
+			auto pit = plugin_params_.find(it.first);
+			if (current == plugin_insts_.end() || current->second != it.second ||
+				pit == plugin_params_.end() ||
+				pit->second->status_ != plugin_status_t::loaded) {
 				locker.unlock();
 				continue;
 			}
 
-			__teardown_instance(locker, it.first, it.second);
+			// The helper leaves the lock released in both the idle and the
+			// busy case.
+			__teardown_instance(locker, it.first, it.second,
+				plugin_status_t::paused);
         }
 		return 0;
 	}
@@ -894,6 +973,16 @@ namespace internal {
 	inline manager::errno_t manager::try_pause(plugin_id_view_t _id)
 	{
         std::unique_lock<std::mutex> locker(mtx_);
+        auto pit = plugin_params_.find(_id);
+        if (pit == plugin_params_.end())
+            return 0;   // unknown plugin: pause is a no-op
+
+        const auto status = pit->second->status_;
+        if (status == plugin_status_t::paused)
+            return 0;
+        if (status != plugin_status_t::loaded)
+            return (MGEC__BUSY);   // loading / pausing / unloading
+
         auto it = plugin_insts_.find(_id);
         if (it == plugin_insts_.end())
             return 0;
@@ -904,7 +993,7 @@ namespace internal {
             return 0;
         }
 		
-		if (!__teardown_instance(locker, pi->id_, pi))
+		if (!__teardown_instance(locker, pi->id_, pi, plugin_status_t::paused))
 			return (MGEC__BUSY);
 		return 0;
 	}
@@ -984,7 +1073,10 @@ namespace internal {
 			return -1;
 		}
 
-        if (paramit->second->status_ != plugin_status_t::loaded) {
+        const auto status = paramit->second->status_;
+        if (status != plugin_status_t::loaded &&
+            status != plugin_status_t::paused) {
+            // loading / pausing / unloading: the create gate is closed.
             locker.unlock();
             __log(mgpf_loglvl_warning, mm::c_format(256,
                 "The plugin(%s) object(%s) was not found",
@@ -1179,12 +1271,17 @@ namespace internal {
             return std::make_tuple(
 				std::shared_ptr<typename __object_factory::derive_adapter_t>{}, errno_t(-1));
 
-        auto sp = std::shared_ptr<typename __object_factory::derive_adapter_t>(
-            object, [](typename __object_factory::derive_adapter_t* _p) {
-			__object_factory::instance().destroy_adapt(_p);
-        });
-		
+        // Take ownership with a unique_ptr before handing it to shared_ptr.
+        // If the control block allocation throws, the unique_ptr deleter
+        // releases the adapter; otherwise the shared_ptr owns it.
+        auto adapter_deleter = [](typename __object_factory::derive_adapter_t* _p) {
+            __object_factory::instance().destroy_adapt(_p);
+        };
+        std::unique_ptr<typename __object_factory::derive_adapter_t,
+                        decltype(adapter_deleter)> holder(object, adapter_deleter);
         object_cleanup.cancel();
+
+        std::shared_ptr<typename __object_factory::derive_adapter_t> sp(std::move(holder));
         return std::make_tuple(sp, errno_t(0));
 	}
 
@@ -1236,6 +1333,106 @@ namespace internal {
 		_inst->ref_counter_.decrement(mtx_);
 	}
 
+	inline void manager::__set_plugin_status_locked(const mm::string_view& _plugin_id,
+		plugin_status_t _status)
+	{
+		auto pit = plugin_params_.find(_plugin_id);
+		if (pit == plugin_params_.end())
+			return;
+
+		auto pp = pit->second->copy();
+		pp->status_ = _status;
+		pit->second = pp;
+	}
+
+	inline void manager::__notify_uninstall(const mm::string_view& _plugin_id,
+		const plugin_parameter::objects_t& _objects)
+	{
+		for (auto& o : _objects) {
+			auto objparam = o.second;
+			if (!objparam)
+				continue;
+
+			__user_handle_ptr uh;
+			{
+				std::lock_guard<std::mutex> uh_locker(mtx_);
+				auto hit = user_handles_.find(objparam->app_type_);
+				if (hit != user_handles_.end())
+					uh = hit->second;
+			}
+
+			if (uh) {
+				for (auto it : uh->uninstall_callbacks_) {
+					try {
+						it.second(_plugin_id, o.first);
+					}
+					catch (std::exception& ex) {
+						__log(mgpf_loglvl_warning, mm::c_format(256,
+							"Uninstall callback threw an exception; desc(%s), plugin(%s) object(%s)",
+							ex.what(), _plugin_id.data(), o.first.data()));
+					}
+					catch (...) {
+						__log(mgpf_loglvl_warning, mm::c_format(256,
+							"Uninstall callback threw an unknown exception; plugin(%s) object(%s)",
+							_plugin_id.data(), o.first.data()));
+					}
+				}
+			}
+
+			std::lock_guard<std::mutex> op_locker(mtx_);
+			auto opit = object_params_.find(o.first);
+			if (opit != object_params_.end() && opit->second == o.second)
+				object_params_.erase(opit);
+		}
+	}
+
+	inline void manager::__abort_plugin(const mm::string_view& _plugin_id)
+	{
+		plugin_parameter::objects_t objParams;
+		std::function<mgpf_exit_func_t> exit_func;
+
+		{
+			std::lock_guard<std::mutex> lock(mtx_);
+			auto pit = plugin_params_.find(_plugin_id);
+			if (pit == plugin_params_.end())
+				return;
+
+			objParams = pit->second->objects_;
+			__set_plugin_status_locked(_plugin_id, plugin_status_t::unloading);
+
+			auto iit = plugin_insts_.find(_plugin_id);
+			if (iit != plugin_insts_.end()) {
+				auto inst = iit->second;
+				exit_func = std::move(inst->exit_func_);
+				for (auto& o : inst->objects_) {
+					auto oiit = object_insts_.find(o.first);
+					if (oiit != object_insts_.end() && oiit->second == o.second)
+						object_insts_.erase(oiit);
+				}
+				plugin_insts_.erase(iit);
+			}
+		}
+
+		if (exit_func) {
+			try {
+				exit_func();
+			}
+			catch (...) {
+				__log(mgpf_loglvl_error, mm::c_format(256,
+					"Plugin exit callback threw an exception; plugin id(%s)", _plugin_id.data()));
+			}
+		}
+
+		__notify_uninstall(_plugin_id, objParams);
+
+		std::lock_guard<std::mutex> lock(mtx_);
+		auto pit = plugin_params_.find(_plugin_id);
+		if (pit != plugin_params_.end()) {
+			__set_plugin_status_locked(_plugin_id, plugin_status_t::unloaded);
+			plugin_params_.erase(pit);
+		}
+	}
+
 	inline manager::errno_t manager::__remove_plugin(const plugin_id_view_t & _id)
 	{
 		std::unique_lock<std::mutex> locker(mtx_);
@@ -1243,107 +1440,62 @@ namespace internal {
 		if (pit == plugin_params_.end()) {
             return (MGEC__NOENT);
 		}
-        auto pluparam = pit->second->copy();
-		pit->second = pluparam;
-		pluparam->status_ = plugin_status_t::unloading;
-		
-		auto iit = plugin_insts_.find(_id);
-		if (iit == plugin_insts_.end())
-		{
-			pluparam->status_ = plugin_status_t::unloaded;
-			plugin_params_.erase(_id);
-			return 0;
-		}
 
-        auto pluinst   = iit->second;
-		auto objParams = pluparam->objects_;
-		locker.unlock();
-		
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-
-		if (pluinst->ref_counter_.is_meet(locker))
-		{
-            auto ec = try_pause(_id);
-            if (ec != 0)
-            {
-                // Undo the unloading mark: the plugin stays registered.
-                locker.lock();
-                pit = plugin_params_.find(_id);
-                if (pit != plugin_params_.end()) {
-                    pluparam = pit->second->copy();
-                    pluparam->status_ = plugin_status_t::loaded;
-                    pit->second = pluparam;
-                }
-                return ec;
-            }
-		}
-		else {
-            // Busy: nothing was torn down, so notify nobody and keep the plugin
-            // usable. The host decides when to retry.
-            locker.lock();
-            pit = plugin_params_.find(_id);
-            if (pit != plugin_params_.end()) {
-                pluparam = pit->second->copy();
-                pluparam->status_ = plugin_status_t::loaded;
-                pit->second = pluparam;
-            }
+		const auto status = pit->second->status_;
+		if (status == plugin_status_t::loading ||
+			status == plugin_status_t::pausing ||
+			status == plugin_status_t::unloading) {
+			// A lifecycle operation already owns this plugin (including a
+			// re-entrant unload from an uninstall callback): nothing is torn
+			// down and no notification is delivered.
 			return (MGEC__BUSY);
 		}
+		if (status == plugin_status_t::unloaded ||
+			status == plugin_status_t::unknown) {
+			return (MGEC__NOENT);
+		}
 
-		// The teardown is committed: notify the host exactly once, then drop the
-		// per-object parameters.
-		for (auto& o : objParams) {
-            auto objparam = o.second;
-            if (!objparam)
-                continue;
+		auto pluparam = pit->second;
+		auto objParams = pluparam->objects_;
 
-			__user_handle_ptr uh;
-			do {
-				std::unique_lock<std::mutex> uh_locker(mtx_);
-				auto hit = user_handles_.find(objparam->app_type_);
-				if (hit == user_handles_.end())
-					continue;
-				uh = hit->second;
-			} while (0);
-			
-            if (!uh)
-                continue;
-			
-            for (auto it : uh->uninstall_callbacks_) 
-			{
-                try {
-                    it.second(_id, o.first);
-                }
-				catch (std::exception& ex) {
-					__log(mgpf_loglvl_warning, mm::c_format(256,
-						"Uninstall callback threw an exception; desc(%s), plugin(%s) object(%s)",
-						ex.what(), _id.data(), o.first.data()));
-				}
-                catch (...) {
-					__log(mgpf_loglvl_warning, mm::c_format(256,
-						"Uninstall callback threw an unknown exception; plugin(%s) object(%s)",
-						_id.data(), o.first.data()));
-                }
-            }
-
-			std::unique_lock<std::mutex> op_locker(mtx_);
-            auto opit = object_params_.find(o.first);
-            if (opit != object_params_.end())
-			{
-				if (opit->second == o.second)
-					object_params_.erase(opit);
+		if (status == plugin_status_t::loaded) {
+			auto iit = plugin_insts_.find(_id);
+			if (iit != plugin_insts_.end() && iit->second) {
+				// Unified teardown: publishes `unloading` before the exit
+				// callback runs and leaves it `unloading` on return.
+				if (!__teardown_instance(locker, _id, iit->second,
+						plugin_status_t::unloading))
+					return (MGEC__BUSY);
+				// locker is unlocked here.
+			}
+			else {
+				// Defensive: no instance left, keep the unload committed.
+				if (iit != plugin_insts_.end())
+					plugin_insts_.erase(iit);
+				__set_plugin_status_locked(_id, plugin_status_t::unloading);
+				locker.unlock();
 			}
 		}
-		
-		locker.lock();
-		pit = plugin_params_.find(_id);
-        if (pit != plugin_params_.end()) {
-			pluparam = pit->second->copy();
-			pluparam->status_ = plugin_status_t::unloaded;
-			pit->second = pluparam;
-        }
-        plugin_insts_.erase (_id);
-		plugin_params_.erase(_id);
+		else {
+			// Paused: the exit callback already ran when the instance was torn
+			// down; remove the registration without running it again.
+			__set_plugin_status_locked(_id, plugin_status_t::unloading);
+			locker.unlock();
+		}
+
+		// The teardown is committed (status `unloading`, instance gone). Notify
+		// the host exactly once; while this runs create/resume are rejected and
+		// a re-entrant unload reports busy.
+		__notify_uninstall(_id, objParams);
+
+		{
+			std::lock_guard<std::mutex> lock(mtx_);
+			auto pit2 = plugin_params_.find(_id);
+			if (pit2 != plugin_params_.end()) {
+				__set_plugin_status_locked(_id, plugin_status_t::unloaded);
+				plugin_params_.erase(pit2);
+			}
+		}
         return 0;
 	}
 
