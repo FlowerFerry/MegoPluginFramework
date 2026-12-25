@@ -902,19 +902,21 @@ namespace internal {
 
 		_locker.unlock();
 
+		// Run the exit callback outside the lock. Success, a non-zero return
+		// code and a thrown exception all fall through to the same cleanup
+		// below; only the log message differs. Plugin-module exceptions are
+		// never inspected (what()/typeid stays across the DLL boundary).
+		MemeInteger_t exit_ret = 0;
 		try {
-			auto ret = exit_func ? exit_func() : 0;
-			if (ret) {
-				__log(mgpf_loglvl_error, mm::c_format(256,
-					"Plugin exit failed; plugin id(%s)", _id.data()));
-			}
+			exit_ret = exit_func ? exit_func() : 0;
 		}
 		catch (...) {
-			// The exit callback lives in the plugin module: its exception text
-			// (what()/typeid) must not be inspected across the DLL boundary.
-			// Report the host-owned identifier only.
 			__log(mgpf_loglvl_error, mm::c_format(256,
 				"Plugin exit callback threw an exception; plugin id(%s)", _id.data()));
+		}
+		if (exit_ret) {
+			__log(mgpf_loglvl_error, mm::c_format(256,
+				"Plugin exit failed; plugin id(%s)", _id.data()));
 		}
 
 		_locker.lock();

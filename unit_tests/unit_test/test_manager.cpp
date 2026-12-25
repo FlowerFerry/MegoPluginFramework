@@ -1699,3 +1699,110 @@ TEST_CASE("manager - a re-entrant unload from an uninstall callback is rejected"
     REQUIRE(inner_ec == MGEC__BUSY);
     REQUIRE(mgr->unload("plug_re") == MGEC__NOENT);
 }
+
+// ---------------------------------------------------------------------------
+// R05: repeat registration must not tear down the loaded plugin, and a failed
+// first-time init must not deliver uninstall notifications for objects that
+// were never published.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int g_r05_exit_calls = 0;
+
+MemeInteger_t r05_exit_func()
+{
+    ++g_r05_exit_calls;
+    return 0;
+}
+
+MemeInteger_t r05_plugin_init(const mgpf_init_params* _params, mmint_t _stsize,
+                              mgpf_exit_func_ptr* _out)
+{
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+    auto ec = reg.init();
+    if (ec) return ec;
+    ec = reg.register_object<test_helper>("r05.object", (const MemeByte_t*)"test.type", 9);
+    if (ec) return ec;
+    *_out = r05_exit_func;
+    return 0;
+}
+
+// Second init of an existing id that fails right after registrar init.
+MemeInteger_t r05_failing_init(const mgpf_init_params* _params, mmint_t _stsize,
+                               mgpf_exit_func_ptr*)
+{
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+    auto ec = reg.init();
+    if (ec) return ec;
+    return -123;
+}
+
+// First-time init: registers one object and then reports failure.
+MemeInteger_t r05_partial_init(const mgpf_init_params* _params, mmint_t _stsize,
+                               mgpf_exit_func_ptr*)
+{
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+    auto ec = reg.init();
+    if (ec) return ec;
+    ec = reg.register_object<test_helper>("r05.partial", (const MemeByte_t*)"test.type", 9);
+    if (ec) return ec;
+    return -123;
+}
+
+} // namespace
+
+TEST_CASE("manager - a failing duplicate init_plugin keeps the loaded plugin working",
+          "[manager][init][r05]")
+{
+    g_r05_exit_calls = 0;
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r05", r05_plugin_init) == 0);
+
+    int uninstall_calls = 0;
+    mgr->register_uninstall_callback("caller", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&) { ++uninstall_calls; });
+
+    // Re-initializing an already loaded id must be rejected instead of tearing
+    // down the plugin that is working.
+    auto second = mgr->init_plugin("plug_r05", r05_failing_init);
+    REQUIRE(second == MGEC__EXIST);
+
+    REQUIRE(uninstall_calls == 0);
+    REQUIRE(g_r05_exit_calls == 0);
+
+    // The original plugin still serves objects.
+    mmp::app_service_adapter app;
+    auto [obj, ec] = mgr->create_object("r05.object", "plug_r05", app, test_factory::instance());
+    REQUIRE(ec == 0);
+    REQUIRE(obj != nullptr);
+    obj.reset();
+
+    REQUIRE(mgr->unload("plug_r05") == 0);
+    REQUIRE(uninstall_calls == 1);
+    REQUIRE(g_r05_exit_calls == 1);
+}
+
+TEST_CASE("manager - a first init that fails after registering an object leaves no notification",
+          "[manager][init][r05]")
+{
+    auto mgr = mmp::manager::create();
+
+    int loaded_calls = 0;
+    int uninstall_calls = 0;
+    mgr->register_objloaded_callback("caller", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&) { ++loaded_calls; });
+    mgr->register_uninstall_callback("caller", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&) { ++uninstall_calls; });
+
+    auto ec = mgr->init_plugin("plug_r05p", r05_partial_init);
+    REQUIRE(ec < 0);
+
+    // The plugin was never published: the object registered by the failing init
+    // must not produce a loaded or uninstall notification.
+    REQUIRE(loaded_calls == 0);
+    REQUIRE(uninstall_calls == 0);
+
+    REQUIRE(mgr->unload("plug_r05p") == MGEC__NOENT);
+}

@@ -491,3 +491,48 @@ TEST_CASE("manager - create_object during uninstall callbacks is rejected",
     REQUIRE(late_ec < 0);
     REQUIRE(late_obj == nullptr);
 }
+
+// ---------------------------------------------------------------------------
+// R04: a throwing exit callback must still complete the pause so the next
+// resume re-initializes and the next pause invokes exit again.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("manager - resume re-initializes after a throwing exit and the next pause exits again",
+          "[manager][exit][r04]")
+{
+    plugin_probe probe;
+    REQUIRE(probe.open());
+    REQUIRE(probe.exit_reset() == 0);
+
+    auto mgr = mmp::manager::create();
+    std::string logs;
+    mgr->set_log_callback([&](mgpf_loglvl_e, const memepp::string_view& _sv)
+    {
+        logs.append(reinterpret_cast<const char*>(_sv.data()), _sv.size());
+        logs.push_back('\n');
+    });
+
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+
+    // First pause: the exit callback increments its counter and throws.
+    _putenv(const_cast<char*>("MGPF_TEST_EXIT_THROW=1"));
+    auto first_pause = mgr->try_pause("dynplug");
+    _putenv(const_cast<char*>("MGPF_TEST_EXIT_THROW="));
+
+    REQUIRE(first_pause == 0);
+    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(logs.find("Plugin exit callback threw") != std::string::npos);
+
+    // A throwing exit must still complete the pause: resume reloads the module
+    // and re-runs plugin init (which hands out the exit callback again).
+    REQUIRE(mgr->resume("dynplug") == 0);
+    REQUIRE(probe.exit_count() == 1);   // resume itself does not call exit
+
+    // The re-initialized instance reaches its exit callback on the next pause.
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+    REQUIRE(probe.exit_count() == 2);
+
+    // Unloading a paused plugin does not run exit a third time.
+    REQUIRE(mgr->unload("dynplug") == 0);
+    REQUIRE(probe.exit_count() == 2);
+}
