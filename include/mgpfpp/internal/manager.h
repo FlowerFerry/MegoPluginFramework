@@ -653,6 +653,10 @@ namespace internal {
 		} while (0);
 		errorCleanup.cancel();
 
+		// Host loaded notifications run while the plugin is still `loading`:
+		// re-entrant create/unload see the closing gate. Each callback is
+		// isolated (including non-std exceptions) so the loop always finishes
+		// and the `loaded` status commit below always runs.
 		for (auto& it : object_params) {
 			__user_handle_ptr uh;
 			do {
@@ -675,6 +679,11 @@ namespace internal {
 					__log(mgpf_loglvl_warning, mm::c_format(256,
 						"Throw an exception when executing a loaded callback. desc(%s), callback name(%s)",
 						ex.what(), cb_it.second.target_type().name()));
+				}
+				catch (...) {
+					__log(mgpf_loglvl_warning, mm::c_format(256,
+						"Throw an unknown exception when executing a loaded callback. callback name(%s)",
+						cb_it.second.target_type().name()));
 				}
 			}
 			

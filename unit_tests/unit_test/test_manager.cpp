@@ -2053,3 +2053,72 @@ TEST_CASE("manager - register callbacks reject invalid struct sizes", "[manager]
 
     REQUIRE(mgr->unload("plug_r10") == 0);
 }
+
+// ---------------------------------------------------------------------------
+// R11: an objloaded callback throwing a non-std exception must be isolated:
+// the other callbacks still run and the plugin still reaches the loaded state.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int g_r11_std_throws  = 0;
+int g_r11_int_throws  = 0;
+int g_r11_normal_calls = 0;
+
+} // namespace
+
+TEST_CASE("manager - objloaded callbacks throwing unknown exceptions do not break init",
+          "[manager][callback][r11]")
+{
+    g_r11_std_throws   = 0;
+    g_r11_int_throws   = 0;
+    g_r11_normal_calls = 0;
+
+    auto mgr = mmp::manager::create();
+
+    mgr->register_objloaded_callback("caller.std", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&)
+        {
+            ++g_r11_std_throws;
+            throw std::runtime_error("objloaded boom");
+        });
+    mgr->register_objloaded_callback("caller.int", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&)
+        {
+            ++g_r11_int_throws;
+            throw 7;
+        });
+    mgr->register_objloaded_callback("caller.ok", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view&)
+        {
+            ++g_r11_normal_calls;
+        });
+
+    int init_ec = -999;
+    bool escaped = false;
+    try {
+        init_ec = mgr->init_plugin("plug_r11", good_plugin_init);
+    }
+    catch (...) {
+        escaped = true;
+    }
+
+    // No exception escapes and the init reports success.
+    CHECK_FALSE(escaped);
+    CHECK(init_ec == 0);
+
+    // Every callback ran independently, including the one after the throwing ones.
+    CHECK(g_r11_std_throws == 1);
+    CHECK(g_r11_int_throws == 1);
+    CHECK(g_r11_normal_calls == 1);
+
+    // The plugin reached the loaded state: create and unload both work.
+    mmp::app_service_adapter app;
+    auto [obj, ec] = mgr->create_object("test.object", "plug_r11", app, test_factory::instance());
+    CHECK(ec == 0);
+    CHECK(obj != nullptr);
+    if (obj)
+        obj.reset();
+
+    CHECK(mgr->unload("plug_r11") == 0);
+}

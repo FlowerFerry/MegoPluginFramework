@@ -204,6 +204,11 @@ is NUL-terminated.
   inspected across the DLL boundary: the log only reports that the callback
   threw. A plugin that wants to report details should catch its own exceptions
   and send them through `log_func`.
+- Host-registered callbacks are isolated per callback: `std::exception` is
+  logged with `what()`, and any other exception is logged as an unknown
+  exception. A throwing loaded/uninstall callback never skips the remaining
+  callbacks or the plugin's final lifecycle transition (a throwing loaded
+  callback still ends with the plugin in `loaded`).
 - Registration and object creation may be called from different threads; the
   manager serializes them internally.
 
