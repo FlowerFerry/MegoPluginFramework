@@ -19,11 +19,46 @@ set(MEMESTRING_UNITTEST_ENABLE  OFF CACHE BOOL "" FORCE)
 set(MEMESTRING_TEST_ENABLE      OFF CACHE BOOL "" FORCE)
 set(MEMESTRING_BENCHMARK_ENABLE OFF CACHE BOOL "" FORCE)
 
-# A sibling working copy is used when present so both repos can be edited
-# together; CI has no such copy and falls back to the pinned download.
+# The pinned download below is the default so the verified test environment is
+# reproducible. Development against the sibling working copy is an explicit
+# opt-in: -DMGPF_USE_LOCAL_MEMESTRING=ON.
+option(MGPF_USE_LOCAL_MEMESTRING
+       "Use the local MemeString working copy instead of the pinned FetchContent revision"
+       OFF)
 set(MGPF_MEMESTRING_LOCAL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../deps/MemeString
-    CACHE PATH "Local meme_string working copy, ignored when absent")
-if (EXISTS ${MGPF_MEMESTRING_LOCAL_DIR}/CMakeLists.txt)
+    CACHE PATH "Local MemeString working copy, used only when MGPF_USE_LOCAL_MEMESTRING=ON")
+
+# MemeString 0.0.11 registers a deliberately failing `tests_not_configured`
+# placeholder whenever its own tests are disabled, even as a subproject. The
+# framework tree owns the CTest list: keep only mgpf_* entries so the
+# documented `ctest --test-dir build` command works with both dependency modes.
+# (Restricting that placeholder to top-level builds belongs in MemeString.)
+function(add_test)
+    if (ARGV0 STREQUAL "NAME")
+        set(_mgpf_test_name "${ARGV1}")
+    else()
+        set(_mgpf_test_name "${ARGV0}")
+    endif()
+    if (_mgpf_test_name MATCHES "^mgpf_")
+        _add_test(${ARGN})
+    else()
+        message(STATUS "Ignoring subproject CTest registration: ${_mgpf_test_name}")
+    endif()
+endfunction()
+
+# Property calls on a filtered subproject test (e.g. MemeString's
+# WILL_FAIL/WORKING_DIRECTORY setup) would otherwise fail the configure.
+function(set_tests_properties)
+    if (ARGV0 MATCHES "^mgpf_")
+        _set_tests_properties(${ARGN})
+    endif()
+endfunction()
+
+if (MGPF_USE_LOCAL_MEMESTRING)
+    if (NOT EXISTS ${MGPF_MEMESTRING_LOCAL_DIR}/CMakeLists.txt)
+        message(FATAL_ERROR
+            "MGPF_USE_LOCAL_MEMESTRING=ON but no MemeString checkout at ${MGPF_MEMESTRING_LOCAL_DIR}")
+    endif()
     set(MGPF_MEMESTRING_SOURCE_DIR ${MGPF_MEMESTRING_LOCAL_DIR})
     add_subdirectory(${MGPF_MEMESTRING_LOCAL_DIR} ${CMAKE_BINARY_DIR}/meme_string_build)
 else()
@@ -87,7 +122,7 @@ target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../deps/MemeString/include
+    ${MGPF_MEMESTRING_SOURCE_DIR}/include
     ${utf-cpp_SOURCE_DIR}/include
     ${MGPF_CATCH2_SINGLE_INCLUDE}
 )
@@ -120,7 +155,6 @@ if (WIN32)
     target_compile_features(mgpf_test_plugin PRIVATE cxx_std_17)
     target_include_directories(mgpf_test_plugin PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../deps/MemeString/include
         ${MGPF_MEMESTRING_SOURCE_DIR}/include
         ${utf-cpp_SOURCE_DIR}/include)
     target_link_libraries(mgpf_test_plugin PRIVATE ${MEMESTRING_PROJECT_NAME})
@@ -134,3 +168,12 @@ endif()
 
 enable_testing()
 add_test(NAME mgpf_unittest COMMAND ${PROJECT_NAME})
+
+# The documented `ctest --test-dir build` command must run only the framework
+# tests. A subproject (MemeString) registers a deliberately failing
+# "tests_not_configured" placeholder when its own tests are disabled, which
+# would otherwise fail the whole run.
+add_test(NAME mgpf_ctest_registration
+         COMMAND ${CMAKE_COMMAND}
+                 -DBINARY_DIR=${CMAKE_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_ctest_registration.cmake)

@@ -18,7 +18,9 @@ objects through typed C++ adapters.
 - CMake 3.14 or newer.
 - A C++17 compiler (MSVC, GCC, Clang).
 - Network access on the first configure: the build downloads MemeString
-  (pinned revision) and utf-cpp. Catch2 v2.13.9 is vendored.
+  (pinned revision) and utf-cpp. Catch2 v2.13.9 is vendored. A local
+  `deps/MemeString` checkout can be used instead by opting in explicitly with
+  `-DMGPF_USE_LOCAL_MEMESTRING=ON`.
 
 ## Build and test
 
@@ -37,6 +39,24 @@ On Windows with Visual Studio:
 cmake -B build -S unit_tests/unit_test -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+```
+
+The default configure always fetches the pinned MemeString revision, so the
+verification environment is reproducible. To build against the sibling
+working copy at `deps/MemeString` while developing both repositories, enable
+the local dependency mode explicitly:
+
+```sh
+cmake -B build -S unit_tests/unit_test -DCMAKE_BUILD_TYPE=Release \
+      -DMGPF_USE_LOCAL_MEMESTRING=ON
+```
+
+Both dependency modes keep the documented `ctest --test-dir build` command
+limited to the framework's own `mgpf_*` tests. During framework development the
+test executable can also be run on its own:
+
+```sh
+ctest --test-dir build -C Release -R '^mgpf_unittest$' --no-tests=error --output-on-failure
 ```
 
 ## Project layout
