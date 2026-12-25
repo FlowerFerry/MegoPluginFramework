@@ -238,6 +238,13 @@ completes. If resume initialization fails, the plugin returns to `paused` with
 its previous object parameters and loading path preserved, so a later `resume`
 can retry.
 
+Every initialization builds a fresh object registration set. Registering the
+same object id twice inside one initialization returns `MGEC__EXIST` and keeps
+the first registration. A successful resume replaces the previous set: objects
+the resumed plugin no longer registers are removed from enumeration, loaded and
+uninstall notifications, and object creation, while re-registered ids always
+store the latest application type.
+
 ## Version macros
 
 Defined in `mgpf/external/plugin.h`:

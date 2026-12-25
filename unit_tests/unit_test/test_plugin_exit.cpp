@@ -637,3 +637,66 @@ TEST_CASE("manager - a failed resume keeps the paused plugin registered for a re
     REQUIRE(mgr->unload("dynplug") == 0);
     REQUIRE(probe.exit_count() == 2);   // the resumed instance exits once on unload
 }
+
+// ---------------------------------------------------------------------------
+// R07: a resume that registers fewer objects must drop the stale ones from the
+// parameter set, the loaded notifications and the enumeration.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("manager - resume drops objects that are no longer registered",
+          "[manager][exit][r07]")
+{
+    skip_env_reset reset_env;
+
+    plugin_probe probe;
+    REQUIRE(probe.open());
+    REQUIRE(probe.exit_reset() == 0);
+
+    set_skip_second_object("0");
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+
+    // Observe only the notifications produced by the resume below.
+    int loaded_events = 0;
+    std::string loaded_id;
+    mgr->register_objloaded_callback("caller", "test.type",
+        [&](const memepp::string_view&, const memepp::string_view& _oid)
+        {
+            ++loaded_events;
+            loaded_id.assign((const char*)_oid.data(), (size_t)_oid.size());
+        });
+
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+
+    // The resumed plugin registers only dyn.object; dyn.object2 is gone.
+    set_skip_second_object("1");
+    REQUIRE(mgr->resume("dynplug") == 0);
+
+    REQUIRE(loaded_id == "dyn.object");
+    CHECK(loaded_events == 1);
+
+    shrink_factory& factory = shrink_factory::instance();
+    int enumerated = 0;
+    std::string enumerated_id;
+    mgr->foreach_all_object_parameter(factory,
+        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        {
+            ++enumerated;
+            enumerated_id.assign((const char*)_op->id_.data(), (size_t)_op->id_.size());
+        });
+    REQUIRE(enumerated_id == "dyn.object");
+    CHECK(enumerated == 1);
+
+    mmp::app_service_adapter app;
+    auto [obj1, ec1] = mgr->create_object("dyn.object", "dynplug", app, factory);
+    REQUIRE(ec1 == 0);
+    REQUIRE(obj1 != nullptr);
+    obj1.reset();
+
+    auto [obj2, ec2] = mgr->create_object("dyn.object2", "dynplug", app, factory);
+    REQUIRE(ec2 < 0);
+    REQUIRE(obj2 == nullptr);
+
+    REQUIRE(mgr->unload("dynplug") == 0);
+}

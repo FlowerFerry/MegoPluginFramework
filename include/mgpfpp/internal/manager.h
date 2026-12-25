@@ -549,14 +549,22 @@ namespace internal {
 	inline manager::errno_t manager::__initialize_plugin(const mm::string & _plugin_id,
 		mgpf_init_func_ptr _func, bool _restore_paused)
 	{
-		// For a resume the previous registration state is the rollback target:
-		// snapshot its object parameters before the plugin init can modify them.
+		// Each initialization builds its own object registration set. The
+		// loading parameter entry holds that set until init succeeds; for a
+		// resume the previous set is snapshotted for rollback, then the staging
+		// set starts empty so stale objects are not carried over.
 		plugin_parameter::objects_t restore_objects;
-		if (_restore_paused) {
+		{
 			std::lock_guard<std::mutex> lock(mtx_);
 			auto pit = plugin_params_.find(_plugin_id);
-			if (pit != plugin_params_.end())
-				restore_objects = pit->second->objects_;
+			if (pit != plugin_params_.end()) {
+				if (_restore_paused)
+					restore_objects = pit->second->objects_;
+
+				auto pp = pit->second->copy();
+				pp->objects_.clear();
+				pit->second = pp;
+			}
 		}
 
 		auto errorCleanup = mg::util::scope_cleanup__create(
@@ -681,6 +689,20 @@ namespace internal {
 			auto pit = plugin_params_.find(_plugin_id);
             if (pit == plugin_params_.end())
                 break;
+
+            if (_restore_paused) {
+                // A successful resume replaces the previous registration set:
+                // drop global parameters of objects this init no longer
+                // registered (their object instances were removed at pause).
+                for (auto& o : restore_objects) {
+                    if (pit->second->objects_.find(o.first) ==
+                        pit->second->objects_.end()) {
+                        auto opit = object_params_.find(o.first);
+                        if (opit != object_params_.end() && opit->second == o.second)
+                            object_params_.erase(opit);
+                    }
+                }
+            }
 
 			auto pp = pit->second->copy();
 			pp->status_ = plugin_status_t::loaded;
@@ -1729,57 +1751,43 @@ namespace internal {
 			auto app_type = __app_type_view(_params->app_type, _params->app_type_slen).to_string();
 
 			std::unique_lock<std::mutex> locker(mtx_);
-            auto objparam = __find_object_param_sync   (_plugin_id, _object_id);
-            auto objinst  = __find_object_instance_sync(_plugin_id, _object_id);
 
-			plugin_param_ptr pluparam;
-			if (!objparam) {
-                objparam = std::make_shared<object_parameter>();
-                objparam->id_ = _object_id.to_string();
-				objparam->app_type_ = app_type;
-				
-                object_params_.insert(std::make_pair(objparam->id_, objparam));
-				
-				auto ppit = plugin_params_.find(_plugin_id);
-				if (ppit != plugin_params_.end())
-				{
-					pluparam = ppit->second->copy();
-					pluparam->objects_.insert(std::make_pair(objparam->id_, objparam));
-                    ppit->second = pluparam;
-				}
-			}
-			else {
-				objparam = objparam->copy();
-				objparam->app_type_ = app_type;
-				
-                object_params_[objparam->id_] = objparam;
-
-                auto ppit = plugin_params_.find(_plugin_id);
-                if (ppit != plugin_params_.end())
-				{
-                    pluparam = ppit->second->copy();
-                    pluparam->objects_.insert(std::make_pair(objparam->id_, objparam));
-                    ppit->second = pluparam;
-                }
+			// Each initialization builds a fresh registration set: an object id
+			// already present in this initialization is a duplicate and is
+			// rejected instead of keeping a stale parameter.
+			auto objparam = __find_object_param_sync(_plugin_id, _object_id);
+			if (objparam) {
+				locker.unlock();
+				__log(mgpf_loglvl_warning, mm::c_format(256,
+					"The object(%s) registered by the plugin(%s) is duplicated in this initialization",
+					_object_id.to_string().data(), _plugin_id.to_string().data()));
+				return (MGEC__EXIST);
 			}
 
-            if (!objinst) {
-                objinst = std::make_shared<__object_instance>();
-                objinst->id_ = _object_id.to_string();
-                object_insts_.insert(std::make_pair(objinst->id_, objinst));
-				
-                auto piit = plugin_insts_.find(_plugin_id);
-                if (piit != plugin_insts_.end())
-                    piit->second->objects_.insert(std::make_pair(objinst->id_, objinst));
-            }
-			
-			objinst->cfunc_		= _params->create_func;
-			objinst->dfunc_		= _params->destroy_func;
+			objparam = std::make_shared<object_parameter>();
+			objparam->id_ = _object_id.to_string();
+			objparam->app_type_ = app_type;
+			object_params_.insert_or_assign(objparam->id_, objparam);
+
+			auto ppit = plugin_params_.find(_plugin_id);
+			if (ppit != plugin_params_.end()) {
+				auto pluparam = ppit->second->copy();
+				pluparam->objects_.insert_or_assign(objparam->id_, objparam);
+				ppit->second = pluparam;
+			}
+
+			auto objinst = std::make_shared<__object_instance>();
+			objinst->id_ = _object_id.to_string();
+			object_insts_.insert_or_assign(objinst->id_, objinst);
 
 			auto piit = plugin_insts_.find(_plugin_id);
-			if (piit != plugin_insts_.end())
+			if (piit != plugin_insts_.end()) {
+				piit->second->objects_.insert_or_assign(objinst->id_, objinst);
 				objinst->dylib_ = piit->second->dylib_;
-			
+			}
+
+			objinst->cfunc_		= _params->create_func;
+			objinst->dfunc_		= _params->destroy_func;
 		}
 		catch (std::exception & ex) {
 			// Host-side bookkeeping only: what() is safe here.

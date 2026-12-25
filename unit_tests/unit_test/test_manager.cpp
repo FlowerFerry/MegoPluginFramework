@@ -1806,3 +1806,92 @@ TEST_CASE("manager - a first init that fails after registering an object leaves 
 
     REQUIRE(mgr->unload("plug_r05p") == MGEC__NOENT);
 }
+
+// ---------------------------------------------------------------------------
+// R07: re-registering the same object id must keep the stored parameter and
+// the creatable factory type consistent.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int g_r07_second_ec = 0;
+
+// Registers the same object id twice: first with "old.type", then "demo.type".
+MemeInteger_t r07_dup_init(const mgpf_init_params* _params, mmint_t _stsize,
+                           mgpf_exit_func_ptr* _out)
+{
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+    auto ec = reg.init();
+    if (ec) return ec;
+
+    mgpf_register_params_t rp{};
+    rp.app_type      = (const MemeByte_t*)"old.type";
+    rp.app_type_slen = 8;
+    rp.create_func   = &app_type_helper::create_func;
+    rp.destroy_func  = &app_type_helper::destroy_func;
+
+    ec = _params->register_object(_params->manage_services->manage,
+                                  (const MemeByte_t*)"r07.object", 10, &rp, sizeof(rp));
+    if (ec) return ec;
+
+    rp.app_type      = (const MemeByte_t*)"demo.type";
+    rp.app_type_slen = 9;
+    g_r07_second_ec = _params->register_object(_params->manage_services->manage,
+                                               (const MemeByte_t*)"r07.object", 10, &rp, sizeof(rp));
+
+    *_out = test_exit_func;
+    return 0;
+}
+
+} // namespace
+
+TEST_CASE("manager - re-registering an object id keeps parameter and factory consistent",
+          "[manager][init][r07]")
+{
+    g_r07_second_ec = 0;
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_r07", r07_dup_init) == 0);
+
+    std::string stored_type;
+    mgr->foreach_all_object_parameter(app_type_factory::instance(),
+        [&](const mmp::plugin_param_ptr&, const mmp::object_param_ptr& _op)
+        {
+            stored_type.assign((const char*)_op->app_type_.data(), (size_t)_op->app_type_.size());
+        });
+    REQUIRE_FALSE(stored_type.empty());
+
+    mmp::app_service_adapter app;
+    auto try_create = [&](const char* _type, size_t _len) -> mmp::manager::errno_t
+    {
+        g_app_type_bytes  = (const MemeByte_t*)_type;
+        g_app_type_length = (mmint_t)_len;
+        app_type_factory::configured_type() = memepp::string(_type, _len);
+
+        auto [obj, ec] = mgr->create_object("r07.object", "plug_r07", app,
+                                            app_type_factory::instance());
+        if (obj)
+            obj.reset();
+        return ec;
+    };
+
+    if (g_r07_second_ec == MGEC__EXIST)
+    {
+        // A duplicate id inside one init is rejected: the first registration
+        // stays authoritative in both the stored parameter and the factory.
+        CHECK(stored_type == "old.type");
+        CHECK(try_create("old.type", 8) == 0);
+        CHECK(try_create("demo.type", 9) < 0);
+    }
+    else
+    {
+        // Overriding is allowed only when the stored parameter follows the
+        // latest registration as well.
+        CHECK(g_r07_second_ec == 0);
+        CHECK(stored_type == "demo.type");
+        CHECK(try_create("demo.type", 9) == 0);
+        CHECK(try_create("old.type", 8) < 0);
+    }
+
+    REQUIRE(mgr->unload("plug_r07") == 0);
+}
