@@ -6,6 +6,11 @@
 #include <string>
 #include <type_traits>
 
+static_assert(std::is_same<mgpf_manager_ptr, mgpf_manage_ptr>::value,
+              "the manager handle alias must preserve the C API type");
+static_assert(std::is_same<decltype(&mgpf_init), mgpf_init_func_ptr>::value,
+              "the exported entry point must match the manager's init callback");
+
 TEST_CASE("plugin.h - version macros are consistent", "[version]")
 {
     REQUIRE(MGPF_VER_MAJOR == 0);

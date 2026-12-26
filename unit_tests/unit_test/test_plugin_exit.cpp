@@ -6,12 +6,13 @@
 #include <mgpfpp/internal/manager.h>
 #include <megopp/os/dynamic_library.h>
 
-#include <windows.h>
+#include "test_plugin_dll.h"
 
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
+#include <filesystem>
+#include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,66 +22,36 @@ namespace mm  = memepp;
 
 namespace {
 
-std::string plugin_dll_name()
-{
-    char exe_path[MAX_PATH] = { 0 };
-    ::GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
-
-    char* last_slash = std::strrchr(exe_path, '\\');
-    if (last_slash)
-        last_slash[1] = 0;
-
-    return std::string(exe_path) + "mgpf_test_plugin.dll";
-}
-
 mm::string plugin_dll_path()
 {
-    auto path = plugin_dll_name();
-    return mm::string(path.c_str());
+    return MGPF_TEST_PLUGIN_PATH;
 }
 
-// Keeps the DLL mapped so the counters stay readable after the manager drops
-// its own reference to the module. The handle is intentionally leaked: letting
-// the last reference go during static destruction crashes the MinGW runtime.
-std::shared_ptr<megopp::os::dynamic_library>& module_anchor()
+// Keep the module mapped while the manager unloads and resumes it. On MinGW
+// the last FreeLibrary during static destruction can crash the runtime.
+plugin_controls& reset_plugin()
 {
-    static auto* anchor = new std::shared_ptr<megopp::os::dynamic_library>();
-    return *anchor;
+    mm::string err;
+    static auto lib = megopp::os::dynamic_library::load(plugin_dll_path(), err, true);
+    INFO(err.data());
+    REQUIRE(lib != nullptr);
+#ifdef __MINGW32__
+    static auto* anchor = new auto(lib);
+    (void)anchor;
+#endif
+    auto get_controls = lib->get_symbol<plugin_controls*()>("mgpf_test_controls");
+    REQUIRE(get_controls != nullptr);
+    auto& controls = *get_controls();
+    controls = {};
+    return controls;
 }
-
-struct plugin_probe
-{
-    std::shared_ptr<megopp::os::dynamic_library> lib;
-    int (*exit_count)() = nullptr;
-    int (*exit_reset)() = nullptr;
-
-    bool open()
-    {
-        mm::string err;
-        lib = megopp::os::dynamic_library::load(plugin_dll_path(), err, true);
-        if (!lib)
-            return false;
-
-        module_anchor() = lib;
-
-        exit_count = lib->get_symbol<int()>("mgpf_test_exit_count");
-        exit_reset = lib->get_symbol<int()>("mgpf_test_exit_reset");
-        return exit_count && exit_reset;
-    }
-};
-
-struct shrink_object_header
-{
-    mgpf_plugin_t base;
-    int           payload = 7;
-};
 
 struct shrink_adapter : public mmp::iplugin
 {
-    MGPF_ADAPTERCLASS_MEMBER(shrink_adapter, shrink_object_header)
+    MGPF_ADAPTERCLASS_MEMBER(shrink_adapter, plugin_object_header)
 };
 
-struct shrink_factory : public mmp::object_adapter<shrink_adapter, shrink_object_header>
+struct shrink_factory : public mmp::object_adapter<shrink_adapter, plugin_object_header>
 {
     virtual memepp::string app_type() const override { return "test.type"; }
 
@@ -91,174 +62,242 @@ struct shrink_factory : public mmp::object_adapter<shrink_adapter, shrink_object
     }
 };
 
-void set_skip_second_object(const char* _value)
+// Synchronize on the actual exit callback instead of guessing when a thread
+// has entered it. Bound the wait so a failed assertion cannot strand the worker.
+struct exit_gate
 {
-    _putenv_s("MGPF_TEST_SKIP_SECOND_OBJECT", _value);
-}
+    std::promise<void> entered;
+    std::promise<void> release;
+    bool timed_out = false;
 
-struct skip_env_reset
-{
-    ~skip_env_reset() { set_skip_second_object(""); }
+    static void block(void* context)
+    {
+        auto& gate = *static_cast<exit_gate*>(context);
+        gate.entered.set_value();
+        gate.timed_out = gate.release.get_future().wait_for(std::chrono::seconds(5))
+                         != std::future_status::ready;
+    }
 };
 
-// The plugin DLL increments its exit counter at the top of the exit callback,
-// before sleeping: observing the counter proves the callback has been entered.
-bool wait_until_exit_entered(plugin_probe& _probe, int _at_least)
+// Replace a private copy of the C module. The C++ probe must stay mapped for
+// the entire test process on MinGW, so it cannot model a real file replacement.
+struct temporary_plugin
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
-    while (std::chrono::steady_clock::now() < deadline)
+    std::filesystem::path path = std::filesystem::temp_directory_path() /
+        ("mgpf-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+         + std::filesystem::path(MGPF_TEST_C_PLUGIN_PATH).extension().string());
+
+    temporary_plugin()
     {
-        if (_probe.exit_count() >= _at_least)
-            return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::filesystem::copy_file(MGPF_TEST_C_PLUGIN_PATH, path);
     }
-    return false;
-}
+
+    ~temporary_plugin()
+    {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+};
 
 } // namespace
 
+TEST_CASE("manager - a library without mgpf_init releases the reserved plugin id",
+          "[manager][load]")
+{
+    auto& probe = reset_plugin();
+    auto mgr = mmp::manager::create();
+    std::string error;
+    mgr->set_log_callback([&](mgpf_loglvl_e level, const mm::string_view& text) {
+        if (level == mgpf_loglvl_error)
+            error.assign(text.data(), text.size());
+    });
+    // MemeString is loadable, but it is not a plugin.
+    CHECK(mgr->load_by_path("dynplug", MGPF_TEST_NON_PLUGIN_PATH) == -1);
+    CHECK(error.find("initialization function") != std::string::npos);
+    CHECK(mgr->unload("dynplug") == MGEC__NOENT);
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+    CHECK(mgr->load_by_path("dynplug", MGPF_TEST_NON_PLUGIN_PATH) == MGEC__EXIST);
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+    CHECK(mgr->load_by_path("dynplug", MGPF_TEST_NON_PLUGIN_PATH) == MGEC__EXIST);
+    REQUIRE(mgr->resume("dynplug") == 0);
+    REQUIRE(mgr->unload("dynplug") == 0);
+    CHECK(probe.exit_calls == 2);
+}
+
+TEST_CASE("manager - resume retries the original path after a loader failure", "[manager][resume]")
+{
+    temporary_plugin module;
+    const mm::string path(module.path.u8string().c_str());
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", path) == 0);
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+    REQUIRE(std::filesystem::remove(module.path));
+    SECTION("file missing") {}
+    SECTION("replacement has no entry point")
+    {
+        REQUIRE(std::filesystem::copy_file(MGPF_TEST_NON_PLUGIN_PATH, module.path));
+    }
+    REQUIRE(mgr->resume("dynplug") == MGEC__NOENT);
+    int entries = 0;
+    mgr->foreach_all_object_parameter(shrink_factory::instance(), [&](const auto& plugin, const auto& object) {
+        CHECK(plugin->status_ == mmp::plugin_status_t::paused);
+        CHECK(plugin->path_ == path);
+        CHECK(object->id() == "c.object");
+        ++entries;
+    });
+    REQUIRE(entries == 1);
+    REQUIRE(std::filesystem::copy_file(MGPF_TEST_C_PLUGIN_PATH, module.path,
+                                       std::filesystem::copy_options::overwrite_existing));
+    REQUIRE(mgr->resume("dynplug") == 0);
+    REQUIRE(mgr->unload("dynplug") == 0);
+}
+
+TEST_CASE("manager - try_pause_idle pauses only idle dynamic plugins", "[manager][pause]")
+{
+    auto& probe = reset_plugin();
+    auto mgr = mmp::manager::create();
+    CHECK(mgr->try_pause_idle() == 0);
+    REQUIRE(mgr->load_by_path("idle", plugin_dll_path()) == 0);
+    REQUIRE(mgr->load_by_path("busy", plugin_dll_path()) == 0);
+    mmp::app_service_adapter app;
+    auto& factory = shrink_factory::instance();
+    auto [held, ec] = mgr->create_object("dyn.object", "busy", app, factory);
+    REQUIRE(ec == 0);
+    REQUIRE(held != nullptr);
+    REQUIRE(mgr->try_pause_idle() == 0);
+    REQUIRE(mgr->try_pause_idle() == 0);
+    CHECK(mgr->try_pause("idle") == 0);
+    CHECK(mgr->try_pause("busy", std::chrono::milliseconds(0)) == MGEC__BUSY);
+    CHECK(probe.exit_calls == 1);
+    int entries = 0;
+    mgr->foreach_all_object_parameter(factory, [&](const auto& plugin, const auto&) {
+        const auto expected = plugin->id() == "busy" ? mmp::plugin_status_t::loaded
+                                                     : mmp::plugin_status_t::paused;
+        CHECK(plugin->status_ == expected);
+        ++entries;
+    });
+    CHECK(entries == 4);
+    held.reset();
+    REQUIRE(mgr->try_pause_idle() == 0);
+    CHECK(probe.exit_calls == 2);
+    CHECK(mgr->unload("idle") == 0);
+    CHECK(mgr->unload("busy") == 0);
+    CHECK(probe.exit_calls == 2);
+}
+
 TEST_CASE("manager - unload invokes the plugin exit function once", "[manager][exit]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
     REQUIRE(mgr->unload("dynplug") == 0);
 
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 }
 
 TEST_CASE("manager - pause invokes the plugin exit function once", "[manager][exit]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
     REQUIRE(mgr->try_pause("dynplug") == 0);
 
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 }
 
 TEST_CASE("manager - resume re-initializes and the next pause exits again", "[manager][exit]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
 
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 
     REQUIRE(mgr->resume("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);   // resume itself must not invoke exit
+    REQUIRE(probe.exit_calls == 1);   // resume itself must not invoke exit
 
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 2);
+    REQUIRE(probe.exit_calls == 2);
 }
 
 TEST_CASE("manager - create_object reports an error when the resumed plugin lost an object", "[manager][create]")
 {
-    skip_env_reset reset_env;
-
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
-
-    set_skip_second_object("0");
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
 
     REQUIRE(mgr->try_pause("dynplug") == 0);
 
-    // The plugin is reloaded here and registers only dyn.object, so the object
-    // parameters still know dyn.object2 while the instance does not.
-    set_skip_second_object("1");
-    REQUIRE(mgr->resume("dynplug") == 0);
+    // The requested id exists when creation starts, but disappears during
+    // the implicit resume. The failed lookup must release its reference.
+    probe.skip_second_object = true;
 
     mmp::app_service_adapter app;
     shrink_factory& factory = shrink_factory::instance();
-
-    bool thrown = false;
-    long cec = -999;
-    std::shared_ptr<shrink_adapter> obj;
-
-    try {
-        auto result = mgr->create_object("dyn.object2", "dynplug", app, factory);
-        obj = std::get<0>(result);
-        cec = (long)std::get<1>(result);
-    }
-    catch (...) {
-        thrown = true;
-    }
-
-    // A missing object must come back as an error code, never as an exception.
-    REQUIRE_FALSE(thrown);
+    auto [obj, cec] = mgr->create_object("dyn.object2", "dynplug", app, factory);
     REQUIRE(obj == nullptr);
     REQUIRE(cec == -1);
-
-    mgr->unload("dynplug");
+    REQUIRE(mgr->unload("dynplug") == 0);
+    CHECK(probe.exit_calls == 2);
 }
 
-TEST_CASE("manager - create_object is rejected while the exit callback runs", "[manager][create]")
+TEST_CASE("manager - an exit callback blocks concurrent use until teardown completes",
+          "[manager][create][pause][unload][r03]")
 {
-    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "600");
-
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
-
+    const auto operation = GENERATE(as<std::string>{}, "pause", "pause_idle", "unload");
+    CAPTURE(operation);
+    auto& probe = reset_plugin();
+    exit_gate gate;
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
-
-    std::thread pauser([&] { mgr->try_pause("dynplug"); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    probe.context = &gate;
+    probe.on_exit = exit_gate::block;
+    auto worker = std::async(std::launch::async, [&] {
+        if (operation == "unload") return mgr->unload("dynplug");
+        if (operation == "pause_idle") return mgr->try_pause_idle();
+        return mgr->try_pause("dynplug");
+    });
+    REQUIRE(gate.entered.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready);
 
     mmp::app_service_adapter app;
-    shrink_factory& factory = shrink_factory::instance();
+    auto& factory = shrink_factory::instance();
+    auto [object, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+    CHECK(object == nullptr);
+    CHECK(ec == -1);
+    CHECK(mgr->try_pause("dynplug") == MGEC__BUSY);
+    CHECK(mgr->resume("dynplug") == MGEC__BUSY);
+    CHECK(mgr->unload("dynplug") == MGEC__BUSY);
+    CHECK(mgr->try_pause_idle() == 0);
+    int visible = 0;
+    mgr->foreach_all_object_parameter(factory, [&](const auto&, const auto&) { ++visible; });
+    CHECK(visible == 0);
 
-    bool thrown = false;
-    long cec = -999;
-    std::shared_ptr<shrink_adapter> obj;
-
-    try {
-        auto result = mgr->create_object("dyn.object", "dynplug", app, factory);
-        obj = std::get<0>(result);
-        cec = (long)std::get<1>(result);
+    gate.release.set_value();
+    REQUIRE(worker.get() == 0);
+    probe.on_exit = nullptr;
+    CHECK_FALSE(gate.timed_out);
+    REQUIRE(probe.exit_calls == 1);
+    if (operation == "unload") {
+        REQUIRE(mgr->unload("dynplug") == MGEC__NOENT);
+    } else {
+        auto [resumed, rc] = mgr->create_object("dyn.object", "dynplug", app, factory);
+        REQUIRE(rc == 0);
+        REQUIRE(resumed != nullptr);
+        resumed.reset();
+        REQUIRE(mgr->unload("dynplug") == 0);
+        CHECK(probe.exit_calls == 2);
     }
-    catch (...) {
-        thrown = true;
-    }
-
-    pauser.join();
-
-    // The create gate is closed for the whole exit callback.
-    REQUIRE_FALSE(thrown);
-    REQUIRE(obj == nullptr);
-    REQUIRE(cec == -1);
-
-    // Once the pause finished, a create wakes the plugin again.
-    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "");
-
-    auto [obj2, cec2] = mgr->create_object("dyn.object", "dynplug", app, factory);
-    REQUIRE(cec2 == 0);
-    REQUIRE(obj2 != nullptr);
-
-    obj2.reset();
-    mgr->unload("dynplug");
 }
 
 TEST_CASE("manager - try_pause with timeout waits for the last object", "[manager][exit]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
@@ -272,26 +311,24 @@ TEST_CASE("manager - try_pause with timeout waits for the last object", "[manage
 
     std::shared_ptr<shrink_adapter> holder = obj;
     obj.reset();
+    const auto start = std::chrono::steady_clock::now();
     std::thread releaser([o = std::move(holder)]() mutable {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         o.reset();
     });
 
-    const auto start = std::chrono::steady_clock::now();
     auto rc = mgr->try_pause("dynplug", std::chrono::milliseconds(3000));
     const auto elapsed = std::chrono::steady_clock::now() - start;
     releaser.join();
 
     REQUIRE(rc == 0);
     REQUIRE(elapsed >= std::chrono::milliseconds(50));
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 }
 
 TEST_CASE("manager - try_pause with timeout reports busy when the object stays alive", "[manager][exit]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
@@ -308,18 +345,16 @@ TEST_CASE("manager - try_pause with timeout reports busy when the object stays a
 
     REQUIRE(rc == MGEC__BUSY);
     REQUIRE(elapsed >= std::chrono::milliseconds(50));
-    REQUIRE(probe.exit_count() == 0);
+    REQUIRE(probe.exit_calls == 0);
 
     obj.reset();
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 }
 
 TEST_CASE("manager - a throwing exit is caught and unload still succeeds", "[manager][exit]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     std::string logs;
@@ -329,15 +364,38 @@ TEST_CASE("manager - a throwing exit is caught and unload still succeeds", "[man
         logs.push_back('\n');
     });
 
-    _putenv(const_cast<char*>("MGPF_TEST_EXIT_THROW=1"));
+    probe.throw_exit = true;
     auto load_ec = mgr->load_by_path("dynplug", plugin_dll_path());
     auto unload_ec = (load_ec == 0) ? mgr->unload("dynplug") : load_ec;
-    _putenv(const_cast<char*>("MGPF_TEST_EXIT_THROW="));
+    probe.throw_exit = false;
 
     REQUIRE(load_ec == 0);
     REQUIRE(unload_ec == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
     REQUIRE(logs.find("Plugin exit callback threw") != std::string::npos);
+}
+
+TEST_CASE("manager - a nonzero exit and a throwing logger do not interrupt teardown",
+          "[manager][exit][log]")
+{
+    auto& probe = reset_plugin();
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+    int errors = 0;
+    mgr->set_log_callback([&](mgpf_loglvl_e level, const mm::string_view& text) {
+        if (level == mgpf_loglvl_error &&
+            std::string(text.data(), text.size()).find("dynplug") != std::string::npos)
+            ++errors;
+        throw std::runtime_error("logger failed");
+    });
+    probe.exit_result = -42;
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+    CHECK(errors == 1);
+    REQUIRE(mgr->resume("dynplug") == 0);
+    REQUIRE(mgr->unload("dynplug") == 0);
+    CHECK(errors == 2);
+    CHECK(probe.exit_calls == 2);
+    CHECK(mgr->unload("dynplug") == MGEC__NOENT);
 }
 
 TEST_CASE("manager - failing dynamic init does not log bad_function_call", "[manager][exit]")
@@ -350,103 +408,19 @@ TEST_CASE("manager - failing dynamic init does not log bad_function_call", "[man
         logs.push_back('\n');
     });
 
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_FAIL=1"));
+    auto& probe = reset_plugin();
+    probe.fail_before_registration = true;
     auto ec = mgr->load_by_path("dynplug", plugin_dll_path());
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_FAIL="));
+    probe.fail_before_registration = false;
 
     REQUIRE(ec < 0);
     REQUIRE(logs.find("bad_function_call") == std::string::npos);
 }
 
-// ---------------------------------------------------------------------------
-// R03: pause / unload / resume lifecycle mutual exclusion
-// ---------------------------------------------------------------------------
-
-TEST_CASE("manager - a second try_pause reports busy while the exit callback runs",
-          "[manager][pause][unload][r03]")
-{
-    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "600");
-
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
-
-    auto mgr = mmp::manager::create();
-    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
-
-    mmp::manager::errno_t first_ec = -999;
-    std::thread pauser([&] { first_ec = mgr->try_pause("dynplug"); });
-
-    const bool entered = wait_until_exit_entered(probe, 1);
-    auto second_ec = entered ? mgr->try_pause("dynplug") : mmp::manager::errno_t(-999);
-
-    pauser.join();
-    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "");
-
-    REQUIRE(entered);
-    REQUIRE(first_ec == 0);
-    // The first pause is still tearing the instance down: a concurrent pause
-    // must report BUSY and the exit callback must have run exactly once.
-    CHECK(second_ec == MGEC__BUSY);
-    CHECK(probe.exit_count() == 1);
-
-    // Once the pause has finished, the paused plugin resumes and unloads.
-    REQUIRE(mgr->resume("dynplug") == 0);
-    REQUIRE(mgr->unload("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 2);
-}
-
-TEST_CASE("manager - resume and unload report busy while the exit callback runs",
-          "[manager][pause][unload][r03]")
-{
-    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "600");
-
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
-
-    auto mgr = mmp::manager::create();
-    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
-
-    mmp::manager::errno_t pause_ec = -999;
-    std::thread pauser([&] { pause_ec = mgr->try_pause("dynplug"); });
-
-    const bool entered = wait_until_exit_entered(probe, 1);
-
-    auto resume_ec = entered ? mgr->resume("dynplug") : mmp::manager::errno_t(-999);
-    auto unload_ec = entered ? mgr->unload("dynplug") : mmp::manager::errno_t(-999);
-
-    mmp::app_service_adapter app;
-    shrink_factory& factory = shrink_factory::instance();
-    long create_ec = -999;
-    if (entered) {
-        auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
-        create_ec = (long)ec;
-    }
-
-    pauser.join();
-    _putenv_s("MGPF_TEST_SLOW_EXIT_MS", "");
-
-    REQUIRE(entered);
-    REQUIRE(pause_ec == 0);
-    // While the exit callback runs the plugin is pausing: resume, unload and
-    // create must all be rejected or report busy.
-    CHECK(resume_ec == MGEC__BUSY);
-    CHECK(unload_ec == MGEC__BUSY);
-    CHECK(create_ec < 0);
-    CHECK(probe.exit_count() == 1);
-
-    // The concurrent calls changed nothing: the paused plugin still unloads.
-    REQUIRE(mgr->unload("dynplug") == 0);
-    REQUIRE(mgr->unload("dynplug") == MGEC__NOENT);
-}
-
 TEST_CASE("manager - create_object during uninstall callbacks is rejected",
           "[manager][unload][create][r03]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
@@ -483,7 +457,7 @@ TEST_CASE("manager - create_object during uninstall callbacks is rejected",
     REQUIRE(reentry_created == 0);
     REQUIRE(reentry_rejected == 2);
     REQUIRE(held == nullptr);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 
     // The unload is complete: no instance survives and the plugin is gone.
     REQUIRE(mgr->unload("dynplug") == MGEC__NOENT);
@@ -501,9 +475,7 @@ TEST_CASE("manager - create_object during uninstall callbacks is rejected",
 TEST_CASE("manager - resume re-initializes after a throwing exit and the next pause exits again",
           "[manager][exit][r04]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     std::string logs;
@@ -516,26 +488,26 @@ TEST_CASE("manager - resume re-initializes after a throwing exit and the next pa
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
 
     // First pause: the exit callback increments its counter and throws.
-    _putenv(const_cast<char*>("MGPF_TEST_EXIT_THROW=1"));
+    probe.throw_exit = true;
     auto first_pause = mgr->try_pause("dynplug");
-    _putenv(const_cast<char*>("MGPF_TEST_EXIT_THROW="));
+    probe.throw_exit = false;
 
     REQUIRE(first_pause == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
     REQUIRE(logs.find("Plugin exit callback threw") != std::string::npos);
 
     // A throwing exit must still complete the pause: resume reloads the module
     // and re-runs plugin init (which hands out the exit callback again).
     REQUIRE(mgr->resume("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);   // resume itself does not call exit
+    REQUIRE(probe.exit_calls == 1);   // resume itself does not call exit
 
     // The re-initialized instance reaches its exit callback on the next pause.
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 2);
+    REQUIRE(probe.exit_calls == 2);
 
     // Unloading a paused plugin does not run exit a third time.
     REQUIRE(mgr->unload("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 2);
+    REQUIRE(probe.exit_calls == 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -546,14 +518,12 @@ TEST_CASE("manager - resume re-initializes after a throwing exit and the next pa
 TEST_CASE("manager - create_object during a resuming init is rejected",
           "[manager][exit][r06]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 
     mmp::app_service_adapter app;
     shrink_factory& factory = shrink_factory::instance();
@@ -583,9 +553,9 @@ TEST_CASE("manager - create_object during a resuming init is rejected",
         in_hook = false;
     });
 
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK=1"));
+    probe.report_init = true;
     auto resume_ec = mgr->resume("dynplug");
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK="));
+    probe.report_init = false;
 
     REQUIRE(resume_ec == 0);
     REQUIRE(hook_calls == 1);
@@ -605,38 +575,45 @@ TEST_CASE("manager - create_object during a resuming init is rejected",
 TEST_CASE("manager - a failed resume keeps the paused plugin registered for a retry",
           "[manager][exit][r06]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 
-    // Resume initialization fails after registering its objects.
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK=1"));
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_FAIL_LATE=1"));
-    auto first = mgr->resume("dynplug");
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_HOOK="));
-    _putenv(const_cast<char*>("MGPF_TEST_INIT_FAIL_LATE="));
-
-    REQUIRE(first == -77);
-
-    // The failed resume must leave the plugin paused and still registered: the
-    // next resume retries and succeeds.
-    auto second = mgr->resume("dynplug");
-    REQUIRE(second == 0);
-
+    // The failed attempt registers fewer objects. It must not publish its
+    // partial set or forget the second object needed for an implicit retry.
+    int published = 0;
+    mgr->register_objloaded_callback("observer", "test.type",
+        [&](const auto&, const auto&) { ++published; });
     mmp::app_service_adapter app;
-    shrink_factory& factory = shrink_factory::instance();
-    auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+    auto& factory = shrink_factory::instance();
+    probe.skip_second_object = true;
+    probe.init_result = -77;
+    SECTION("explicit resume")
+    {
+        CHECK(mgr->resume("dynplug") == -77);
+    }
+    SECTION("automatic resume")
+    {
+        auto [failed, rc] = mgr->create_object("dyn.object2", "dynplug", app, factory);
+        CHECK(rc == -77);
+        CHECK(failed == nullptr);
+    }
+    CHECK(published == 0);
+    CHECK(probe.exit_calls == 1);
+    probe.skip_second_object = false;
+    probe.init_result = 0;
+
+    auto [obj, ec] = mgr->create_object("dyn.object2", "dynplug", app, factory);
     REQUIRE(ec == 0);
     REQUIRE(obj != nullptr);
+    CHECK(published == 2);
     obj.reset();
 
     REQUIRE(mgr->unload("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 2);   // the resumed instance exits once on unload
+    REQUIRE(probe.exit_calls == 2);   // the resumed instance exits once on unload
 }
 
 // ---------------------------------------------------------------------------
@@ -647,13 +624,7 @@ TEST_CASE("manager - a failed resume keeps the paused plugin registered for a re
 TEST_CASE("manager - resume drops objects that are no longer registered",
           "[manager][exit][r07]")
 {
-    skip_env_reset reset_env;
-
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
-
-    set_skip_second_object("0");
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
@@ -671,7 +642,7 @@ TEST_CASE("manager - resume drops objects that are no longer registered",
     REQUIRE(mgr->try_pause("dynplug") == 0);
 
     // The resumed plugin registers only dyn.object; dyn.object2 is gone.
-    set_skip_second_object("1");
+    probe.skip_second_object = true;
     REQUIRE(mgr->resume("dynplug") == 0);
 
     REQUIRE(loaded_id == "dyn.object");
@@ -702,6 +673,43 @@ TEST_CASE("manager - resume drops objects that are no longer registered",
     REQUIRE(mgr->unload("dynplug") == 0);
 }
 
+TEST_CASE("manager - resume routes creation and notifications to the updated application type",
+          "[manager][resume][apptype]")
+{
+    struct updated_factory : mmp::object_adapter<shrink_adapter, plugin_object_header>,
+                             mmp::singleton_factory<updated_factory>
+    {
+        mm::string app_type() const override { return "next.type"; }
+    };
+
+    auto& probe = reset_plugin();
+    probe.skip_second_object = true;
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+    REQUIRE(mgr->try_pause("dynplug") == 0);
+
+    int stale = 0, loaded = 0, removed = 0;
+    auto old = [&](const auto&, const auto&) { ++stale; };
+    mgr->register_objloaded_callback("observer", "test.type", old);
+    mgr->register_uninstall_callback("observer", "test.type", old);
+    mgr->register_objloaded_callback("observer", "next.type", [&](const auto&, const auto&) { ++loaded; });
+    mgr->register_uninstall_callback("observer", "next.type", [&](const auto&, const auto&) { ++removed; });
+    probe.change_type = true;
+    REQUIRE(mgr->resume("dynplug") == 0);
+    CHECK(loaded == 1);
+    mmp::app_service_adapter app;
+    auto [wrong, error] = mgr->create_object("dyn.object", "dynplug", app, shrink_factory::instance());
+    CHECK(error != 0);
+    CHECK(wrong == nullptr);
+    auto [object, ec] = mgr->create_object("dyn.object", "dynplug", app, updated_factory::instance());
+    REQUIRE(ec == 0);
+    REQUIRE(object != nullptr);
+    object.reset();
+    REQUIRE(mgr->unload("dynplug") == 0);
+    CHECK(removed == 1);
+    CHECK(stale == 0);
+}
+
 // ---------------------------------------------------------------------------
 // R08: unloading a paused plugin must notify and release its parameters exactly
 // once, without running the exit callback again.
@@ -710,9 +718,7 @@ TEST_CASE("manager - resume drops objects that are no longer registered",
 TEST_CASE("manager - unloading a paused plugin notifies once and releases its parameters",
           "[manager][unload][r08]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
@@ -722,7 +728,7 @@ TEST_CASE("manager - unloading a paused plugin notifies once and releases its pa
         [&](const memepp::string_view&, const memepp::string_view&) { ++uninstall_calls; });
 
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 
     shrink_factory& factory = shrink_factory::instance();
     std::vector<std::weak_ptr<const mmp::object_parameter>> weak_params;
@@ -738,7 +744,7 @@ TEST_CASE("manager - unloading a paused plugin notifies once and releases its pa
     // One notification per object although no instance exists any more.
     CHECK(uninstall_calls == 2);
     // The exit callback already ran at pause time: unload must not run it again.
-    CHECK(probe.exit_count() == 1);
+    CHECK(probe.exit_calls == 1);
     // Every object parameter is released.
     for (auto& w : weak_params)
         CHECK(w.expired());
@@ -754,31 +760,16 @@ TEST_CASE("manager - unloading a paused plugin notifies once and releases its pa
 TEST_CASE("manager - load_by_path accepts only a zero init result",
           "[manager][exit][r09]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
 
-    struct init_result_case
+    for (const int result : {-1, 7, 0})
     {
-        const char*          value;
-        mmp::manager::errno_t expected;
-    };
-
-    const init_result_case cases[] = {
-        { "0",  0 },
-        { "-1", -1 },
-        { "7",  7 },
-    };
-
-    for (const auto& c : cases)
-    {
-        _putenv_s("MGPF_TEST_INIT_RESULT", c.value);
+        CAPTURE(result);
+        probe.init_result = result;
         auto ec = mgr->load_by_path("dynplug", plugin_dll_path());
-        _putenv_s("MGPF_TEST_INIT_RESULT", "");
-
-        CHECK(ec == c.expected);
+        CHECK(ec == result);
 
         if (ec == 0)
         {
@@ -795,18 +786,16 @@ TEST_CASE("manager - load_by_path accepts only a zero init result",
 TEST_CASE("manager - resume accepts only a zero init result",
           "[manager][exit][r09]")
 {
-    plugin_probe probe;
-    REQUIRE(probe.open());
-    REQUIRE(probe.exit_reset() == 0);
+    auto& probe = reset_plugin();
 
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
     REQUIRE(mgr->try_pause("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 1);
+    REQUIRE(probe.exit_calls == 1);
 
-    _putenv_s("MGPF_TEST_INIT_RESULT", "7");
+    probe.init_result = 7;
     auto first = mgr->resume("dynplug");
-    _putenv_s("MGPF_TEST_INIT_RESULT", "");
+    probe.init_result = 0;
 
     // The positive result is a failure and the code is preserved.
     CHECK(first == 7);
@@ -823,5 +812,5 @@ TEST_CASE("manager - resume accepts only a zero init result",
     obj.reset();
 
     REQUIRE(mgr->unload("dynplug") == 0);
-    REQUIRE(probe.exit_count() == 2);
+    REQUIRE(probe.exit_calls == 2);
 }

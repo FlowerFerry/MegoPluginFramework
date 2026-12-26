@@ -53,9 +53,18 @@ cmake -B build -S unit_tests/unit_test -DCMAKE_BUILD_TYPE=Release \
       -DMGPF_USE_LOCAL_MEMESTRING=ON
 ```
 
-Both dependency modes keep the documented `ctest --test-dir build` command
-limited to the framework's own `mgpf_*` tests. During framework development the
-test executable can also be run on its own:
+Both dependency modes register three framework tests with CTest.
+`mgpf_unittest` runs the Catch2 suite, `mgpf_example_manager` checks the
+host example's output, and `mgpf_ctest_registration` checks that the suite and
+example are registered and dependency tests are excluded.
+
+The suite loads a plugin compiled as C to exercise the public plugin API.
+On Windows and Linux it also builds a C++ test plugin for pause, resume,
+callback and unload tests. The file replacement tests use a temporary copy
+of the C plugin. Keep the built modules in the build tree when running the
+suite directly.
+
+To run just the Catch2 suite:
 
 ```sh
 ctest --test-dir build -C Release -R '^mgpf_unittest$' --no-tests=error --output-on-failure

@@ -145,9 +145,18 @@ if (WIN32)
             $<TARGET_FILE_DIR:${PROJECT_NAME}>)
 endif()
 
-if (WIN32)
-    # Test-only plugin DLL used by test_plugin_exit.cpp. Only a dynamically
-    # loaded plugin exercises the manager exit path, so a real DLL is required.
+# A pure C plugin exercises the public ABI and can be physically replaced
+# between loads without keeping a second C++ runtime mapped.
+add_library(mgpf_test_c_plugin MODULE test_c_plugin.c)
+target_include_directories(mgpf_test_c_plugin PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    $<TARGET_PROPERTY:${MEMESTRING_PROJECT_NAME},INTERFACE_INCLUDE_DIRECTORIES>)
+add_dependencies(${PROJECT_NAME} mgpf_test_c_plugin)
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    MGPF_TEST_C_PLUGIN_PATH="$<TARGET_FILE:mgpf_test_c_plugin>")
+
+if (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Pause and resume require a real shared library, including on Linux.
     add_library(mgpf_test_plugin SHARED test_plugin_dll.cpp)
     set_target_properties(mgpf_test_plugin PROPERTIES
         PREFIX ""
@@ -164,6 +173,13 @@ if (WIN32)
 
     add_dependencies(${PROJECT_NAME} mgpf_test_plugin)
     target_sources(${PROJECT_NAME} PRIVATE test_plugin_exit.cpp)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE
+        MGPF_TEST_PLUGIN_PATH="$<TARGET_FILE:mgpf_test_plugin>"
+        MGPF_TEST_NON_PLUGIN_PATH="$<TARGET_FILE:${MEMESTRING_PROJECT_NAME}>")
+    target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+        target_link_libraries(${PROJECT_NAME} PRIVATE stdc++fs)
+    endif()
 endif()
 
 # --- Host example (examples/manager/main.cpp) ---
@@ -187,6 +203,10 @@ endif()
 
 enable_testing()
 add_test(NAME mgpf_unittest COMMAND ${PROJECT_NAME})
+set_tests_properties(mgpf_unittest PROPERTIES TIMEOUT 120)
+add_test(NAME mgpf_example_manager COMMAND mgpf_example_manager)
+set_tests_properties(mgpf_example_manager PROPERTIES
+    PASS_REGULAR_EXPRESSION "object value = 42[\r\n]+plugin exit[\r\n]+done")
 
 # The documented `ctest --test-dir build` command must run only the framework
 # tests. A subproject (MemeString) registers a deliberately failing

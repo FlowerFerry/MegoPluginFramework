@@ -8,10 +8,12 @@
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace mmp = mgpfpp::internal;
@@ -122,18 +124,21 @@ MemeInteger_t throwing_plugin_init(const mgpf_init_params*, mmint_t, mgpf_exit_f
     throw std::runtime_error("boom");
 }
 
-MemeInteger_t bad_version_plugin_init(const mgpf_init_params* _params, mmint_t _stsize, mgpf_exit_func_ptr* _out)
+template<mgpf_version_t Version>
+MemeInteger_t versioned_plugin_init(const mgpf_init_params* _params, mmint_t _stsize, mgpf_exit_func_ptr* _out)
 {
-    // report a framework version with a higher minor than the manager supports
     mgpf_build_info_t info{};
     info.ifacelang = mgpf_ifacelang_C;
-    info.version = MEGO__MAKE_VERSION_NUMBER(MGPF_VER_MAJOR, MGPF_VER_MINOR + 1, 0);
-    info.build_date = (const MemeByte_t*)__DATE__;
-    info.build_date_slen = sizeof(__DATE__) - 1;
-    info.build_time = (const MemeByte_t*)__TIME__;
-    info.build_time_slen = sizeof(__TIME__) - 1;
+    info.version = Version;
+    info.build_date = (const MemeByte_t*)"2025-01-02.extra";
+    info.build_date_slen = 10;
+    info.build_time = (const MemeByte_t*)"12:34:56.extra";
+    info.build_time_slen = 8;
 
     auto ec = _params->register_plugin_info(_params->manage_services->manage, &info, sizeof(info));
+    if (ec) return ec;
+    mgpfpp::external::plugin_registrar reg(_params, _stsize);
+    ec = reg.register_object<test_helper>("test.object", (const MemeByte_t*)"test.type", 9);
     if (ec) return ec;
     *_out = test_exit_func;
     return 0;
@@ -145,6 +150,8 @@ MemeInteger_t bad_version_plugin_init(const mgpf_init_params* _params, mmint_t _
 
 struct test_adapter : public mmp::iplugin
 {
+    int payload() const { return obj_->payload; }
+
     MGPF_ADAPTERCLASS_MEMBER(test_adapter, test_object_header)
 };
 
@@ -425,25 +432,61 @@ TEST_CASE("plugin_valid - tampered fields fail", "[plugin_valid]")
 
     // wrong app type
     REQUIRE(mmp::default_plugin_valid_func(&p, (const MemeByte_t*)"other.typ", 9) == -1);
+    CHECK(mmp::default_plugin_valid_func(&p, nullptr, -1) == -1);
 
     // wrong app type length
     REQUIRE(mmp::default_plugin_valid_func(&p, (const MemeByte_t*)"test.type", 8) == -1);
 
-    // restore, then tamper __v1 and __v3
-    REQUIRE(mmp::default_plugin_fill_func(&p, sizeof(mgpf_plugin_t),
-                (const MemeByte_t*)"test.type", 9) == 0);
-    p.__v1 ^= 0xFF;
-    REQUIRE(mmp::default_plugin_valid_func(&p, (const MemeByte_t*)"test.type", 9) == -1);
-
-    REQUIRE(mmp::default_plugin_fill_func(&p, sizeof(mgpf_plugin_t),
-                (const MemeByte_t*)"test.type", 9) == 0);
-    p.__v3 = 1;
+    // Each field must be checked independently, with the correct type.
+    SECTION("signature") { p.__v0 ^= 1; }
+    SECTION("type hash") { p.__v1 ^= 1; }
+    SECTION("type length") { p.__v2 ^= 1; }
+    SECTION("reserved") { p.__v3 ^= 1; }
     REQUIRE(mmp::default_plugin_valid_func(&p, (const MemeByte_t*)"test.type", 9) == -1);
 }
 
 // ---------------------------------------------------------------------------
 // manager::init_plugin (static registration path)
 // ---------------------------------------------------------------------------
+
+TEST_CASE("manager - a C plugin can log and request an application service", "[manager][c_api]")
+{
+    struct adapter : mmp::iplugin
+    {
+        void* result() const { return obj_->object; }
+        MGPF_ADAPTERCLASS_MEMBER(adapter, mgpf_plugin_object_header_t)
+    };
+    struct factory : mmp::object_adapter<adapter, mgpf_plugin_object_header_t>,
+                     mmp::singleton_factory<factory>
+    {
+        mmx::string app_type() const override { return "c.type"; }
+    };
+
+    auto mgr = mmp::manager::create();
+    std::vector<std::string> messages;
+    mgr->set_log_callback([&](mgpf_loglvl_e level, const mmx::string_view& text) {
+        if (level == mgpf_loglvl_info)
+            messages.emplace_back(text.data(), text.size());
+    });
+    REQUIRE(mgr->load_by_path("c", MGPF_TEST_C_PLUGIN_PATH) == 0);
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front() == "[c] ready");
+
+    mmp::app_service_adapter app;
+    app.application_services().invoke_service = [](mgpf_app_ptr handle, const uint8_t* name,
+                                                    mmint_t length, void* out) -> MemeInteger_t {
+        if (!out || !name || mm_view(name, length) != "c.object")
+            return -1;
+        *static_cast<void**>(out) = handle;
+        return 0;
+    };
+    auto [object, ec] = mgr->create_object("c.object", "c", app, factory::instance());
+    REQUIRE(ec == 0);
+    REQUIRE(object != nullptr);
+    CHECK(object->result() == &app);
+    object.reset();
+    CHECK(mgr->unload("c") == 0);
+}
 
 TEST_CASE("manager - init_plugin success with static plugin", "[manager]")
 {
@@ -479,8 +522,15 @@ TEST_CASE("manager - init_plugin propagates plugin error code", "[manager]")
 {
     auto mgr = mmp::manager::create();
     REQUIRE(mgr->init_plugin("plug_fail", failing_plugin_init) == -123);
+    auto positive = [](const mgpf_init_params* p, mmint_t size, mgpf_exit_func_ptr* out) -> MemeInteger_t {
+        auto ec = good_plugin_init(p, size, out);
+        return ec ? ec : 7;
+    };
+    REQUIRE(mgr->init_plugin("plug_fail", positive) == 7);
     // failed init must leave no state behind
     REQUIRE(mgr->unload("plug_fail") == MGEC__NOENT);
+    REQUIRE(mgr->init_plugin("plug_fail", good_plugin_init) == 0);
+    REQUIRE(mgr->unload("plug_fail") == 0);
 }
 
 TEST_CASE("manager - init_plugin rejects plugin without exit function", "[manager]")
@@ -493,7 +543,9 @@ TEST_CASE("manager - init_plugin rejects plugin without exit function", "[manage
 TEST_CASE("manager - init_plugin cancels when plugin registers no object", "[manager]")
 {
     auto mgr = mmp::manager::create();
+    g_exit_marker.clear();
     REQUIRE(mgr->init_plugin("plug_empty", empty_plugin_init) == MGEC__CANCELED);
+    CHECK(g_exit_marker == "exited");
     REQUIRE(mgr->unload("plug_empty") == MGEC__NOENT);
 }
 
@@ -507,8 +559,76 @@ TEST_CASE("manager - init_plugin catches throwing plugin", "[manager]")
 TEST_CASE("manager - init_plugin rejects incompatible framework version", "[manager]")
 {
     auto mgr = mmp::manager::create();
-    REQUIRE(mgr->init_plugin("plug_ver", bad_version_plugin_init) != 0);
+    SECTION("different major")
+    {
+        constexpr auto major = MEGO__MAKE_VERSION_NUMBER(MGPF_VER_MAJOR + 1, 0, 0);
+        REQUIRE(mgr->init_plugin("plug_ver", versioned_plugin_init<major>) == -1);
+    }
+    SECTION("newer minor")
+    {
+        constexpr auto minor = MEGO__MAKE_VERSION_NUMBER(MGPF_VER_MAJOR, MGPF_VER_MINOR + 1, 0);
+        REQUIRE(mgr->init_plugin("plug_ver", versioned_plugin_init<minor>) == -1);
+    }
     REQUIRE(mgr->unload("plug_ver") == MGEC__NOENT);
+}
+
+TEST_CASE("manager - compatible plugin build information is published with explicit lengths",
+          "[manager][init]")
+{
+    auto mgr = mmp::manager::create();
+    constexpr auto patched = MEGO__MAKE_VERSION_NUMBER(MGPF_VER_MAJOR, MGPF_VER_MINOR, 99999);
+    constexpr auto earlier = MEGO__MAKE_VERSION_NUMBER(MGPF_VER_MAJOR, 0, 0);
+    REQUIRE(mgr->init_plugin("patch", versioned_plugin_init<patched>) == 0);
+    REQUIRE(mgr->init_plugin("earlier", versioned_plugin_init<earlier>) == 0);
+    int visits = 0;
+    mgr->foreach_all_object_parameter(test_factory::instance(),
+        [&](const mmp::const_plugin_param_ptr& plugin, const mmp::const_object_param_ptr&)
+        {
+            ++visits;
+            CHECK(plugin->version_ == (plugin->id() == "patch" ? patched : earlier));
+            CHECK(plugin->builddate_ == "2025-01-02");
+            CHECK(plugin->buildtime_ == "12:34:56");
+        });
+    CHECK(visits == 2);
+}
+
+TEST_CASE("manager - invalid registration arguments do not reserve the object id",
+          "[manager][init]")
+{
+    static std::vector<std::pair<const char*, MemeInteger_t>> errors;
+    errors.clear();
+    auto init = [](const mgpf_init_params* p, mmint_t size, mgpf_exit_func_ptr* out)
+    {
+        auto handle = p->manage_services->manage;
+        auto id = (const MemeByte_t*)"test.object";
+        mgpf_build_info_t info{};
+        info.version = MGPF_VER_NUMBER;
+        mgpf_register_params_t rp{ (const MemeByte_t*)"test.type", 9, test_create_func, test_destroy_func };
+        auto no_create = rp;
+        no_create.create_func = nullptr;
+        auto no_destroy = rp;
+        no_destroy.destroy_func = nullptr;
+        errors = {
+            { "missing service handle", p->manage_services->invoke_service(nullptr, id, 11, nullptr) },
+            { "missing info handle", p->register_plugin_info(nullptr, &info, sizeof(info)) },
+            { "missing build info", p->register_plugin_info(handle, nullptr, sizeof(info)) },
+            { "missing object handle", p->register_object(nullptr, id, 11, &rp, sizeof(rp)) },
+            { "empty id", p->register_object(handle, id, 0, &rp, sizeof(rp)) },
+            { "missing params", p->register_object(handle, id, 11, nullptr, sizeof(rp)) },
+            { "missing create", p->register_object(handle, id, 11, &no_create, sizeof(rp)) },
+            { "missing destroy", p->register_object(handle, id, 11, &no_destroy, sizeof(rp)) }
+        };
+        return good_plugin_init(p, size, out);
+    };
+    auto mgr = mmp::manager::create();
+    const auto ec = mgr->init_plugin("plugin", init);
+    for (const auto& error : errors)
+    {
+        INFO(error.first);
+        CHECK(error.second == MGEC__INVAL);
+    }
+    REQUIRE(ec == 0);
+    REQUIRE(mgr->unload("plugin") == 0);
 }
 
 TEST_CASE("manager - unload of unknown plugin returns MGEC__NOENT", "[manager]")
@@ -552,11 +672,9 @@ TEST_CASE("manager - create_object success and object payload", "[manager][creat
     REQUIRE(ec == 0);
     REQUIRE(obj != nullptr);
 
-    // the adapter must expose the plugin-created object
-    auto* header = dynamic_cast<mmp::iplugin*>(obj.get());
-    REQUIRE(header != nullptr);
-
-    mgr->unload("plug1");
+    CHECK(obj->payload() == 7);
+    obj.reset();
+    REQUIRE(mgr->unload("plug1") == 0);
 }
 
 TEST_CASE("manager - create_object rejects a non-singleton factory", "[manager][create]")
@@ -580,6 +698,77 @@ TEST_CASE("manager - create_object rejects a non-singleton factory", "[manager][
     obj2.reset();
 
     REQUIRE(mgr->unload("plug1") == 0);
+}
+
+TEST_CASE("manager - create_object_ptr forwards the request and releases the plugin on failure",
+          "[manager][create][app_service]")
+{
+    // The C callbacks cannot capture the test's locals.
+    enum class outcome { success, null_object, exception };
+    static outcome result;
+    static int calls;
+    static std::string requested_id;
+    static const mgpf_app_services_t* services;
+    calls = 0;
+    requested_id.clear();
+    services = nullptr;
+    g_object_destroyed = 0;
+
+    SECTION("valid object") { result = outcome::success; }
+    SECTION("create_func returns null") { result = outcome::null_object; }
+    SECTION("create_func throws") { result = outcome::exception; }
+
+    auto init = [](const mgpf_init_params* params, mmint_t, mgpf_exit_func_ptr* out)
+    {
+        mgpf_register_params_t rp{};
+        rp.app_type = (const MemeByte_t*)"test.type";
+        rp.app_type_slen = 9;
+        rp.destroy_func = counting_destroy_func;
+        rp.create_func = [](mgpf_obj_params* p, mmint_t size) -> void*
+        {
+            ++calls;
+            if (!p || size < (mmint_t)sizeof(*p) || !p->obj_id || !p->preproc)
+                return nullptr;
+            requested_id.assign((const char*)p->obj_id, (size_t)p->id_slen);
+            services = p->app_services;
+            if (result == outcome::exception)
+                throw std::runtime_error("create failed");
+            if (result == outcome::null_object)
+                return nullptr;
+            return test_create_func(p, size);
+        };
+        *out = test_exit_func;
+        return params->register_object(params->manage_services->manage,
+            (const MemeByte_t*)"probe", 5, &rp, sizeof(rp));
+    };
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plugin", init) == 0);
+    mmp::app_service_adapter app;
+    auto& factory = test_factory::instance();
+    mmp::iplugin sentinel;
+    mmp::iplugin* raw = &sentinel;
+    const auto ec = mgr->create_object_ptr(mmx::string_view("probe.trailing", 5),
+                                           "plugin", app, factory, raw);
+    CHECK(calls == 1);
+    CHECK(requested_id == "probe");
+    CHECK(services == &app.application_services());
+    CHECK(g_object_destroyed == 0);
+    if (result == outcome::success)
+    {
+        REQUIRE(ec == 0);
+        REQUIRE(raw != nullptr);
+        REQUIRE(raw != &sentinel);
+        CHECK(mgr->unload("plugin") == MGEC__BUSY);
+        CHECK(factory.destroy_adapt(raw) == 0);
+        CHECK(g_object_destroyed == 1);
+    }
+    else
+    {
+        CHECK(ec == -1);
+        CHECK(raw == nullptr);
+    }
+    REQUIRE(mgr->unload("plugin") == 0);
 }
 
 TEST_CASE("manager - create_object unknown object id returns -1", "[manager][create]")
@@ -736,12 +925,12 @@ TEST_CASE("manager - unload with timeout waits for the last object", "[manager][
 
     std::shared_ptr<test_adapter> holder = obj;
     obj.reset();
+    const auto start = std::chrono::steady_clock::now();
     std::thread releaser([o = std::move(holder)]() mutable {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         o.reset();
     });
 
-    const auto start = std::chrono::steady_clock::now();
     auto rc = mgr->unload("plug1", std::chrono::milliseconds(3000));
     const auto elapsed = std::chrono::steady_clock::now() - start;
 
@@ -874,12 +1063,13 @@ TEST_CASE("app_service_adapter - invoke reports not implemented when no handler"
     REQUIRE(svc.invoke_service(svc.app, (const uint8_t*)"svc", 3, nullptr) == MGEC__INVAL);
 }
 
-TEST_CASE("app_service_adapter - log callback with null app is a no-op", "[app_service]")
+TEST_CASE("app_service_adapter - logging without a handler is a no-op", "[app_service]")
 {
     mmp::app_service_adapter app;
     auto& svc = app.application_services();
-    svc.log_func(nullptr, mgpf_loglvl_info, (const uint8_t*)"msg", 3);
-    // must not crash; also verify the manager-side log callback tolerates null
+    const uint8_t msg[] = {'m', 's', 'g'};
+    REQUIRE_NOTHROW(svc.log_func(nullptr, mgpf_loglvl_info, msg, sizeof(msg)));
+    REQUIRE_NOTHROW(svc.log_func(svc.app, mgpf_loglvl_info, msg, sizeof(msg)));
 }
 
 // ---------------------------------------------------------------------------
@@ -905,14 +1095,29 @@ TEST_CASE("manager - log callback receives framework messages", "[manager][log]"
 // plugin_parameter::copy
 // ---------------------------------------------------------------------------
 
-TEST_CASE("manager - plugin_parameter copy preserves the plugin status", "[manager][copy]")
+TEST_CASE("manager - parameter copies can be edited without changing the original", "[manager][copy]")
 {
-    mmp::plugin_parameter pp;
-    pp.status_ = mmp::plugin_status_t::loaded;
-
-    auto copied = pp.copy();
-    REQUIRE(copied != nullptr);
-    REQUIRE(copied->status_ == mmp::plugin_status_t::loaded);
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("original", good_plugin_init) == 0);
+    int visits = 0;
+    mgr->foreach_all_object_parameter(test_factory::instance(), [&](const auto& plugin, const auto& object) {
+        ++visits;
+        auto copied = plugin->copy();
+        auto item = object->copy();
+        REQUIRE(copied != nullptr);
+        REQUIRE(item != nullptr);
+        CHECK(copied->status_ == mmp::plugin_status_t::loaded);
+        CHECK(copied->id() == "original");
+        CHECK(copied->objects_.at("test.object") == object);
+        CHECK(item->id() == "test.object");
+        CHECK(item->app_type_ == "test.type");
+        copied->objects_.clear();
+        item->app_type_ = "edited";
+        CHECK(plugin->objects_.size() == 1);
+        CHECK(object->app_type_ == "test.type");
+    });
+    CHECK(visits == 1);
+    CHECK(mgr->unload("original") == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1890,23 +2095,11 @@ TEST_CASE("manager - re-registering an object id keeps parameter and factory con
         return ec;
     };
 
-    if (g_r07_second_ec == MGEC__EXIST)
-    {
-        // A duplicate id inside one init is rejected: the first registration
-        // stays authoritative in both the stored parameter and the factory.
-        CHECK(stored_type == "old.type");
-        CHECK(try_create("old.type", 8) == 0);
-        CHECK(try_create("demo.type", 9) < 0);
-    }
-    else
-    {
-        // Overriding is allowed only when the stored parameter follows the
-        // latest registration as well.
-        CHECK(g_r07_second_ec == 0);
-        CHECK(stored_type == "demo.type");
-        CHECK(try_create("demo.type", 9) == 0);
-        CHECK(try_create("old.type", 8) < 0);
-    }
+    // The first registration stays authoritative for both metadata and creation.
+    CHECK(g_r07_second_ec == MGEC__EXIST);
+    CHECK(stored_type == "old.type");
+    CHECK(try_create("old.type", 8) == 0);
+    CHECK(try_create("demo.type", 9) < 0);
 
     REQUIRE(mgr->unload("plug_r07") == 0);
 }
@@ -2183,92 +2376,20 @@ TEST_CASE("manager - create_object_ptr reports failure when the adapter is null"
 }
 
 // ---------------------------------------------------------------------------
-// R16: the default app handle of an app_service_adapter must always point at
-// the adapter itself. Either the adapter is non-copyable, or a copy rebinds
-// the handle to the new object.
+// R16: copying or moving would invalidate the embedded service handle.
 // ---------------------------------------------------------------------------
 
-namespace {
-
-template<typename Adapter>
-void r16_check_copy_construct()
+TEST_CASE("app_service_adapter - the service handle has a stable owner", "[app_service][r16]")
 {
-    if constexpr (std::is_copy_constructible<Adapter>::value)
-    {
-        Adapter original;
-        original.version(42);
+    using adapter = mmp::app_service_adapter;
+    STATIC_REQUIRE_FALSE(std::is_copy_constructible_v<adapter>);
+    STATIC_REQUIRE_FALSE(std::is_copy_assignable_v<adapter>);
+    STATIC_REQUIRE_FALSE(std::is_move_constructible_v<adapter>);
+    STATIC_REQUIRE_FALSE(std::is_move_assignable_v<adapter>);
 
-        Adapter copy(original);
-        CHECK(copy.application_services().app == reinterpret_cast<mgpf_app_ptr>(&copy));
-        CHECK(copy.application_services().app != reinterpret_cast<mgpf_app_ptr>(&original));
-        CHECK(copy.version() == 42);
-        CHECK(original.application_services().app == reinterpret_cast<mgpf_app_ptr>(&original));
-    }
-    else
-    {
-        SUCCEED("app_service_adapter is not copy constructible");
-    }
-}
-
-template<typename Adapter>
-void r16_check_copy_assign()
-{
-    if constexpr (std::is_copy_assignable<Adapter>::value)
-    {
-        Adapter original;
-        original.version(42);
-
-        Adapter assigned;
-        assigned = original;
-        CHECK(assigned.application_services().app == reinterpret_cast<mgpf_app_ptr>(&assigned));
-        CHECK(assigned.application_services().app != reinterpret_cast<mgpf_app_ptr>(&original));
-        CHECK(assigned.version() == 42);
-        CHECK(original.application_services().app == reinterpret_cast<mgpf_app_ptr>(&original));
-    }
-    else
-    {
-        SUCCEED("app_service_adapter is not copy assignable");
-    }
-}
-
-} // namespace
-
-TEST_CASE("app_service_adapter - copies rebind the default callback handle to themselves",
-          "[app_service][r16]")
-{
-    mmp::app_service_adapter self;
+    adapter self;
     CHECK(self.application_services().app == reinterpret_cast<mgpf_app_ptr>(&self));
-
-    r16_check_copy_construct<mmp::app_service_adapter>();
-    r16_check_copy_assign<mmp::app_service_adapter>();
 }
-
-// ---------------------------------------------------------------------------
-// R15: the enumeration callback must not be able to mutate manager state
-// through the returned parameters, while re-entering the manager stays allowed.
-// ---------------------------------------------------------------------------
-
-namespace {
-
-template<typename Manager, typename Factory>
-void r15_probe(Manager& _mgr, Factory& _factory, int& _reentry_ec)
-{
-    _mgr.foreach_all_object_parameter(_factory,
-        [&](const auto& _pp, const auto& _op)
-        {
-            using pointee_t = std::remove_reference_t<decltype(*_op)>;
-            if constexpr (!std::is_const<pointee_t>::value)
-            {
-                // Mutable view: try to change the stored application type.
-                _op->app_type_ = memepp::string("other.type", 10);
-            }
-
-            // Re-entering the manager from the callback must stay allowed.
-            _reentry_ec = (int)_mgr.unload("no.such.plugin");
-        });
-}
-
-} // namespace
 
 TEST_CASE("manager - enumeration does not expose mutable manager state",
           "[manager][foreach][r15]")
@@ -2287,8 +2408,14 @@ TEST_CASE("manager - enumeration does not expose mutable manager state",
         obj.reset();
     }
 
-    int reentry_ec = 0;
-    r15_probe(*mgr, factory, reentry_ec);
+    mmp::manager::errno_t reentry_ec = 0;
+    mgr->foreach_all_object_parameter(factory, [&](const auto& plugin, const auto& object) {
+        STATIC_REQUIRE(std::is_const_v<std::remove_reference_t<decltype(*plugin)>>);
+        STATIC_REQUIRE(std::is_const_v<std::remove_reference_t<decltype(*object)>>);
+        using nested = decltype(*plugin->objects_.at(object->id()));
+        STATIC_REQUIRE(std::is_const_v<std::remove_reference_t<nested>>);
+        reentry_ec = mgr->unload("no.such.plugin");
+    });
 
     // The callback could re-enter the manager.
     CHECK(reentry_ec == MGEC__NOENT);
@@ -2302,4 +2429,169 @@ TEST_CASE("manager - enumeration does not expose mutable manager state",
         obj.reset();
 
     REQUIRE(mgr->unload("plug_r15") == 0);
+}
+
+TEST_CASE("manager - enumeration keeps the original snapshot when a plugin is replaced",
+          "[manager][foreach]")
+{
+    auto mgr = mmp::manager::create();
+    auto& factory = test_factory::instance();
+    REQUIRE(mgr->init_plugin("plug", plugin_a_two_objects_init) == 0);
+
+    std::vector<std::string> seen;
+    std::weak_ptr<const mmp::object_parameter> original;
+    mgr->foreach_all_object_parameter(factory, [&](const auto& plugin, const auto& object) {
+        if (seen.empty()) {
+            original = object;
+            REQUIRE(mgr->unload("plug") == 0);
+            REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+        }
+        // Both old entries must still be readable, even after reusing the id.
+        CHECK(plugin->status_ == mmp::plugin_status_t::loaded);
+        seen.push_back(parameter_key(plugin, object));
+    });
+    std::sort(seen.begin(), seen.end());
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0] == "plug/pluginA.object.1");
+    CHECK(seen[1] == "plug/pluginA.object.2");
+    CHECK(original.expired());
+
+    seen.clear();
+    mgr->foreach_all_object_parameter(factory, [&](const auto& plugin, const auto& object) {
+        seen.push_back(parameter_key(plugin, object));
+    });
+    REQUIRE(seen.size() == 1);
+    CHECK(seen.front() == "plug/test.object");
+    REQUIRE(mgr->unload("plug") == 0);
+}
+
+TEST_CASE("manager - lifecycle callbacks cannot use or republish a plugin in transition",
+          "[manager][callback]")
+{
+    auto mgr = mmp::manager::create();
+    auto& factory = test_factory::instance();
+    mmp::app_service_adapter app;
+    int calls = 0, visible = 0;
+    mmp::manager::errno_t init = 0, resume = 0, pause = 0, unload = 0, create = 0;
+    std::shared_ptr<test_adapter> created;
+
+    // Record outcomes for assertions outside the manager's callback exception handler.
+    auto inspect = [&](const mmx::string_view& plugin, const mmx::string_view& object) {
+        if (++calls != 1) return;
+        mgr->foreach_all_object_parameter(factory, [&](const auto&, const auto&) { ++visible; });
+        std::tie(created, create) = mgr->create_object(object, plugin, app, factory);
+        resume = mgr->resume(plugin);
+        pause = mgr->try_pause(plugin);
+        unload = mgr->unload(plugin);
+        init = mgr->init_plugin("plug", good_plugin_init);
+    };
+
+    SECTION("loaded notification precedes publication")
+    {
+        mgr->register_objloaded_callback("observer", "test.type", inspect);
+        REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+        auto [object, ec] = mgr->create_object("test.object", "plug", app, factory);
+        REQUIRE(ec == 0);
+        REQUIRE(object != nullptr);
+        object.reset();
+        REQUIRE(mgr->unload("plug") == 0);
+    }
+    SECTION("uninstall notification precedes removal")
+    {
+        REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+        mgr->register_uninstall_callback("observer", "test.type", inspect);
+        REQUIRE(mgr->unload("plug") == 0);
+        REQUIRE(mgr->resume("plug") == MGEC__NOENT);
+    }
+
+    REQUIRE(calls == 1);
+    CHECK(visible == 0);
+    CHECK(created == nullptr);
+    CHECK(create != 0);
+    CHECK(resume == MGEC__BUSY);
+    CHECK(pause == MGEC__BUSY);
+    CHECK(unload == MGEC__BUSY);
+    CHECK(init == MGEC__EXIST);
+}
+
+TEST_CASE("manager - a throwing uninstall callback can replace itself for the next unload",
+          "[manager][callback]")
+{
+    auto mgr = mmp::manager::create();
+    int original = 0, replacement = 0, observer = 0;
+    mgr->register_uninstall_callback("observer", "test.type",
+        [&](const auto&, const auto&) { ++observer; });
+    mgr->register_uninstall_callback("subscriber", "test.type", [&](const auto&, const auto&) {
+        ++original;
+        mgr->register_uninstall_callback("subscriber", "test.type",
+            [&](const auto&, const auto&) { ++replacement; });
+        throw 7;
+    });
+
+    REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+    REQUIRE(mgr->unload("plug") == 0);
+    CHECK(original == 1);
+    CHECK(replacement == 0);
+    CHECK(observer == 1);
+
+    REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+    REQUIRE(mgr->unload("plug") == 0);
+    CHECK(original == 1);
+    CHECK(replacement == 1);
+    CHECK(observer == 2);
+}
+
+TEST_CASE("manager - static plugins sharing an object id keep independent lifetimes",
+          "[manager][unload]")
+{
+    g_r05_exit_calls = 0;
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("first", r05_plugin_init) == 0);
+    REQUIRE(mgr->init_plugin("second", r05_plugin_init) == 0);
+    REQUIRE(mgr->try_pause("first") == 0);
+    REQUIRE(mgr->try_pause_idle() == 0);
+    REQUIRE(mgr->resume("first") == 0);
+    REQUIRE(g_r05_exit_calls == 0);
+
+    mmp::app_service_adapter app;
+    auto& factory = test_factory::instance();
+    auto [first, ec1] = mgr->create_object("r05.object", "first", app, factory);
+    auto [second, ec2] = mgr->create_object("r05.object", "second", app, factory);
+    REQUIRE(ec1 == 0);
+    REQUIRE(ec2 == 0);
+    REQUIRE(first != nullptr);
+    REQUIRE(second != nullptr);
+    second.reset();
+    REQUIRE(mgr->unload("second") == 0);
+    CHECK(g_r05_exit_calls == 1);
+    REQUIRE(mgr->unload("first", std::chrono::milliseconds(0)) == MGEC__BUSY);
+
+    auto [another, ec3] = mgr->create_object("r05.object", "first", app, factory);
+    REQUIRE(ec3 == 0);
+    REQUIRE(another != nullptr);
+    first.reset();
+    REQUIRE(mgr->unload("first") == MGEC__BUSY);
+    another.reset();
+    REQUIRE(mgr->unload("first") == 0);
+    CHECK(g_r05_exit_calls == 2);
+}
+
+TEST_CASE("manager - the last adapter keeps its plugin alive after manager destruction",
+          "[manager][create][exit]")
+{
+    g_r05_exit_calls = 0;
+    auto mgr = mmp::manager::create();
+    std::weak_ptr<mmp::manager> owner = mgr;
+    REQUIRE(mgr->init_plugin("plug", r05_plugin_init) == 0);
+    mmp::app_service_adapter app;
+    auto [object, ec] = mgr->create_object("r05.object", "plug", app, test_factory::instance());
+    REQUIRE(ec == 0);
+    REQUIRE(object != nullptr);
+
+    mgr.reset();
+    REQUIRE(owner.expired());
+    REQUIRE(g_r05_exit_calls == 0);
+    CHECK(object->payload() == 7);
+    object.reset();
+    CHECK(g_r05_exit_calls == 1);
 }

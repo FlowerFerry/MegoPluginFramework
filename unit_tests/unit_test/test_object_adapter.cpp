@@ -31,6 +31,15 @@ struct dummy_factory : public mgpfpp::internal::object_adapter<dummy_adapter, du
     }
 };
 
+struct by_value_factory { static by_value_factory instance(); };
+struct const_ref_factory { static const const_ref_factory& instance(); };
+struct automatic_factory : mgpfpp::internal::singleton_factory<automatic_factory> {};
+
+static_assert(!mgpfpp::internal::factory_instance_traits<by_value_factory>::value,
+              "an instance returned by value cannot identify a singleton");
+static_assert(!mgpfpp::internal::factory_instance_traits<const_ref_factory>::value,
+              "a factory must return a mutable reference");
+
 // Compile-time contract of the adapter: ownership of the source object is
 // unique, so duplicating the adapter would run the destroy callback twice.
 // The probe bodies below are guarded with `if constexpr` so this file still
@@ -100,6 +109,13 @@ copy_probe_result probe_copy_assign(Factory& _factory, dummy_src& _first, dummy_
 }
 
 } // namespace
+
+TEST_CASE("object_adapter - singleton_factory always returns the same instance", "[object_adapter]")
+{
+    auto& first = automatic_factory::instance();
+    auto& second = automatic_factory::instance();
+    REQUIRE(&first == &second);
+}
 
 TEST_CASE("object_adapter - adapter is neither copyable nor movable", "[object_adapter]")
 {

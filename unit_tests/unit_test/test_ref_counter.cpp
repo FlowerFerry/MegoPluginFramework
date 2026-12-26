@@ -94,6 +94,43 @@ TEST_CASE("ref_counter - decrement below the minimum is a no-op", "[ref_counter]
     REQUIRE(rc.count_ == 0);
 }
 
+TEST_CASE("ref_counter - unique_lock is released for callbacks and restored for the caller", "[ref_counter]")
+{
+    const bool initially_locked = GENERATE(false, true);
+    std::mutex mtx;
+    std::unique_lock<std::mutex> lock(mtx, std::defer_lock);
+    if (initially_locked)
+        lock.lock();
+
+    ref_counter<std::mutex> rc{2};
+    rc.compare_value_ = 1;
+    int fired = 0;
+    rc.set_callback([&](const ref_counter<std::mutex>& counter) {
+        ++fired;
+        CHECK_FALSE(lock.owns_lock());
+        CHECK(counter.count_ == 1);
+    });
+
+    rc.increment(lock);
+    CHECK(lock.owns_lock() == initially_locked);
+    rc.decrement(lock);
+    CHECK(lock.owns_lock() == initially_locked);
+    CHECK(fired == 0);
+    CHECK_FALSE(rc.is_meet(lock));
+    CHECK(lock.owns_lock() == initially_locked);
+
+    rc.decrement(lock);
+    CHECK(lock.owns_lock() == initially_locked);
+    CHECK(fired == 1);
+    CHECK(rc.is_meet(lock));
+    CHECK(lock.owns_lock() == initially_locked);
+
+    rc.decrement(lock);
+    CHECK(lock.owns_lock() == initially_locked);
+    CHECK(rc.count_ == 1);
+    CHECK(fired == 1);
+}
+
 TEST_CASE("ref_counter - is_meet true when count <= compare_value", "[ref_counter]")
 {
     std::mutex mtx;
