@@ -616,6 +616,56 @@ TEST_CASE("manager - a failed resume keeps the paused plugin registered for a re
     REQUIRE(probe.exit_calls == 2);   // the resumed instance exits once on unload
 }
 
+TEST_CASE("manager - reentrant changes to the requested plugin id release any pending reference",
+          "[manager][create][resume]")
+{
+    auto& probe = reset_plugin();
+    probe.skip_second_object = true;
+    mm::string_view requested("dynplug");
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->load_by_path("dynplug", plugin_dll_path()) == 0);
+    mmp::app_service_adapter app;
+    auto& factory = shrink_factory::instance();
+
+    // Rebind only the caller's view. Both literals stay valid for the entire
+    // call, and each callback runs synchronously on the calling thread.
+    SECTION("loaded callback changes the selection during implicit resume")
+    {
+        REQUIRE(mgr->try_pause("dynplug") == 0);
+        mgr->register_objloaded_callback("observer", "test.type",
+            [&](const auto&, const auto&) { requested = mm::string_view("missing"); });
+        auto [failed, ec] = mgr->create_object("dyn.object", requested, app, factory);
+        CHECK(failed == nullptr);
+        CHECK(ec < 0);
+    }
+    SECTION("factory changes the selection after acquiring the plugin reference")
+    {
+        struct selecting_factory : shrink_factory
+        {
+            mm::string_view& id;
+            explicit selecting_factory(mm::string_view& view) : id(view) {}
+            mm::string app_type() const override
+            {
+                id = mm::string_view("missing");
+                return shrink_factory::app_type();
+            }
+        } selecting(requested);
+
+        mmp::iplugin* raw = nullptr;
+        auto ec = mgr->create_object_ptr("dyn.object", requested, app, selecting, raw);
+        CHECK(raw == nullptr);
+        CHECK(ec < 0);
+        if (raw)
+            selecting.destroy_adapt(raw);
+    }
+    CHECK(requested == "missing");
+    auto [object, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
+    REQUIRE(ec == 0);
+    REQUIRE(object != nullptr);
+    object.reset();
+    REQUIRE(mgr->unload("dynplug") == 0);
+}
+
 // ---------------------------------------------------------------------------
 // R07: a resume that registers fewer objects must drop the stale ones from the
 // parameter set, the loaded notifications and the enumeration.
@@ -793,19 +843,23 @@ TEST_CASE("manager - resume accepts only a zero init result",
     REQUIRE(mgr->try_pause("dynplug") == 0);
     REQUIRE(probe.exit_calls == 1);
 
-    probe.init_result = 7;
-    auto first = mgr->resume("dynplug");
-    probe.init_result = 0;
-
-    // The positive result is a failure and the code is preserved.
-    CHECK(first == 7);
-
-    // The plugin is still paused and registered: a later resume retries.
-    auto second = mgr->resume("dynplug");
-    REQUIRE(second == 0);
-
     mmp::app_service_adapter app;
     shrink_factory& factory = shrink_factory::instance();
+    probe.init_result = 7;
+    SECTION("explicit resume preserves the original error")
+    {
+        CHECK(mgr->resume("dynplug") == 7);
+        probe.init_result = 0;
+        REQUIRE(mgr->resume("dynplug") == 0);
+    }
+    SECTION("implicit resume cannot report success without an object")
+    {
+        auto [failed, rc] = mgr->create_object("dyn.object", "dynplug", app, factory);
+        CHECK(failed == nullptr);
+        CHECK(rc < 0);
+        probe.init_result = 0;
+    }
+    CHECK(probe.exit_calls == 1);
     auto [obj, ec] = mgr->create_object("dyn.object", "dynplug", app, factory);
     REQUIRE(ec == 0);
     REQUIRE(obj != nullptr);

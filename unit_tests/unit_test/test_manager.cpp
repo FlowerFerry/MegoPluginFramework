@@ -556,6 +556,45 @@ TEST_CASE("manager - init_plugin catches throwing plugin", "[manager]")
     REQUIRE(mgr->unload("plug_throw") == MGEC__NOENT);
 }
 
+TEST_CASE("manager - a throwing exit runs once during rollback or manager destruction",
+          "[manager][exit][init]")
+{
+    static int exits;
+    static mgpf_init_func_ptr init;
+    exits = 0;
+    auto plugin = [](const mgpf_init_params* p, mmint_t size, mgpf_exit_func_ptr* out) {
+        auto ec = init(p, size, out);
+        *out = []() -> MemeInteger_t {
+            ++exits;
+            throw std::runtime_error("exit failed");
+        };
+        return ec;
+    };
+    std::string errors;
+    auto mgr = mmp::manager::create();
+    SECTION("no objects registered")
+    {
+        init = empty_plugin_init;
+        mgr->set_log_callback([&](mgpf_loglvl_e level, const mmx::string_view& message) {
+            if (level == mgpf_loglvl_error)
+                errors.append(message.data(), message.size());
+        });
+        CHECK(mgr->init_plugin("plug", plugin) == MGEC__CANCELED);
+        CHECK(exits == 1);
+        CHECK(errors.find("Plugin exit callback threw") != std::string::npos);
+        CHECK(mgr->unload("plug") == MGEC__NOENT);
+        REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+    }
+    SECTION("loaded plugin still owned by manager")
+    {
+        init = good_plugin_init;
+        REQUIRE(mgr->init_plugin("plug", plugin) == 0);
+        CHECK(exits == 0);
+    }
+    mgr.reset();
+    CHECK(exits == 1);
+}
+
 TEST_CASE("manager - init_plugin rejects incompatible framework version", "[manager]")
 {
     auto mgr = mmp::manager::create();
@@ -1336,6 +1375,36 @@ struct throwing_destroy_object
 
 int g_throwing_destroy_calls = 0;
 
+// manager copies its logger before dispatch. A copy can fail even when the
+// callable itself never throws. Disarm first so reporting the failure works.
+struct log_copy_state
+{
+    enum fault { none, standard, unknown } next = none;
+    bool wait_for_destroy = false;
+    std::string messages;
+};
+
+struct copy_failing_logger
+{
+    log_copy_state& state;
+    explicit copy_failing_logger(log_copy_state& s) : state(s) {}
+    copy_failing_logger(const copy_failing_logger& other) : state(other.state)
+    {
+        if (state.wait_for_destroy && !g_throwing_destroy_calls)
+            return;
+        const auto fault = std::exchange(state.next, log_copy_state::none);
+        if (fault == log_copy_state::standard)
+            throw std::runtime_error("logger copy failed");
+        if (fault == log_copy_state::unknown)
+            throw 42;
+    }
+
+    void operator()(mgpf_loglvl_e, const mmx::string_view& message) const
+    {
+        state.messages.append(message.data(), message.size());
+    }
+};
+
 void* throwing_destroy_create(mgpf_obj_params* _params, mmint_t _stsize)
 {
     if (!_params || _stsize < (mmint_t)sizeof(mgpf_obj_params_t))
@@ -1558,6 +1627,80 @@ TEST_CASE("manager - destroy callback throwing during create cleanup is caught",
     REQUIRE(mgr->unload("plug_tc") == 0);
 }
 
+TEST_CASE("manager - a second exception while reporting a destroy failure releases the plugin",
+          "[manager][create][log]")
+{
+    log_copy_state log;
+    auto mgr = mmp::manager::create();
+    mgr->set_log_callback(copy_failing_logger(log));
+    g_throwing_destroy_calls = 0;
+    // A rejected object emits a verification warning before cleanup starts.
+    log.wait_for_destroy = true;
+    log.next = log_copy_state::standard;
+    mmp::app_service_adapter app;
+    SECTION("adapter releases an accepted object")
+    {
+        REQUIRE(mgr->init_plugin("plug", throwing_destroy_plugin_init) == 0);
+        auto [obj, ec] = mgr->create_object("td.object", "plug", app,
+                                            throwing_destroy_factory::instance());
+        REQUIRE(ec == 0);
+        REQUIRE(obj != nullptr);
+        obj.reset();
+    }
+    SECTION("manager cleans up a rejected object")
+    {
+        REQUIRE(mgr->init_plugin("plug", throwing_cleanup_plugin_init) == 0);
+        auto [obj, ec] = mgr->create_object("tc.object", "plug", app,
+                                            throwing_cleanup_factory::instance());
+        CHECK(ec == -1);
+        CHECK(obj == nullptr);
+    }
+    CHECK(g_throwing_destroy_calls == 1);
+    CHECK(log.next == log_copy_state::none);
+    CHECK(mgr->unload("plug") == 0);
+}
+
+TEST_CASE("manager - failed callback replacement preserves the previous subscriptions",
+          "[manager][callback]")
+{
+    struct failing_copy
+    {
+        failing_copy() = default;
+        failing_copy(failing_copy&&) = default;
+        failing_copy(const failing_copy&) { throw std::runtime_error("copy failed"); }
+        void operator()(const mmx::string_view&, const mmx::string_view&) const {}
+    };
+    auto mgr = mmp::manager::create();
+    int loaded = 0, removed = 0;
+    mgr->register_objloaded_callback("host", "test.type", [&](const auto&, const auto&) { ++loaded; });
+    mgr->register_uninstall_callback("host", "test.type", [&](const auto&, const auto&) { ++removed; });
+    REQUIRE_THROWS_AS(mgr->register_objloaded_callback("host", "test.type", failing_copy{}),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(mgr->register_uninstall_callback("host", "test.type", failing_copy{}),
+                      std::runtime_error);
+    REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+    REQUIRE(mgr->unload("plug") == 0);
+    CHECK(loaded == 1);
+    CHECK(removed == 1);
+}
+
+TEST_CASE("manager - load releases its reservation if reporting a loaded callback failure throws",
+          "[manager][callback][load][log]")
+{
+    log_copy_state log;
+    auto mgr = mmp::manager::create();
+    mgr->set_log_callback(copy_failing_logger(log));
+    mgr->register_objloaded_callback("host", "c.type", [&](const auto&, const auto&) {
+        log.next = log_copy_state::standard;
+        throw 42;
+    });
+    REQUIRE_THROWS_WITH(mgr->load_by_path("plug", MGPF_TEST_C_PLUGIN_PATH), "logger copy failed");
+    CHECK(mgr->unload("plug") == MGEC__NOENT);
+    mgr->register_objloaded_callback("host", "c.type", {});
+    REQUIRE(mgr->load_by_path("plug", MGPF_TEST_C_PLUGIN_PATH) == 0);
+    REQUIRE(mgr->unload("plug") == 0);
+}
+
 // ---------------------------------------------------------------------------
 // R02: a shared_ptr construction failure (control block allocation) must not
 // destroy the adapter twice. Every failure path below must destroy the source
@@ -1729,6 +1872,17 @@ int  g_alloc_counter = 0;
 int  g_alloc_fail_at = -1;
 bool g_alloc_armed   = false;
 
+struct scoped_allocation_failure
+{
+    explicit scoped_allocation_failure(int index)
+    {
+        g_alloc_counter = 0;
+        g_alloc_fail_at = index;
+        g_alloc_armed = true;
+    }
+    ~scoped_allocation_failure() { g_alloc_armed = false; }
+};
+
 void* r02_inject_alloc(std::size_t _size)
 {
     if (g_alloc_armed && g_alloc_counter++ == g_alloc_fail_at)
@@ -1751,6 +1905,55 @@ void  operator delete(void* _p) noexcept { std::free(_p); }
 void  operator delete[](void* _p) noexcept { std::free(_p); }
 void  operator delete(void* _p, std::size_t) noexcept { std::free(_p); }
 void  operator delete[](void* _p, std::size_t) noexcept { std::free(_p); }
+
+TEST_CASE("manager - registration exceptions roll back without publishing the object",
+          "[manager][init][log]")
+{
+    log_copy_state log;
+    auto mgr = mmp::manager::create();
+    mgr->set_log_callback(copy_failing_logger(log));
+    int notifications = 0;
+    auto notify = [&](const auto&, const auto&) { ++notifications; };
+    mgr->register_objloaded_callback("observer", "test.type", notify);
+    mgr->register_uninstall_callback("observer", "test.type", notify);
+
+    mgpf_init_func_ptr init = nullptr;
+    SECTION("allocation failure while recording a valid object")
+    {
+        init = [](const mgpf_init_params* p, mmint_t, mgpf_exit_func_ptr* out) {
+            *out = test_exit_func;
+            mgpf_register_params_t rp{ (const MemeByte_t*)"test.type", 9, test_create_func, test_destroy_func };
+            scoped_allocation_failure fail_first(0);
+            return p->register_object(p->manage_services->manage, (const MemeByte_t*)"test.object",
+                                      11, &rp, sizeof(rp));
+        };
+    }
+    SECTION("logger copy fails while reporting a missing factory")
+    {
+        log.next = GENERATE(log_copy_state::standard, log_copy_state::unknown);
+        init = [](const mgpf_init_params* p, mmint_t, mgpf_exit_func_ptr* out) {
+            *out = test_exit_func;
+            mgpf_register_params_t rp{ (const MemeByte_t*)"test.type", 9, nullptr, test_destroy_func };
+            return p->register_object(p->manage_services->manage, (const MemeByte_t*)"test.object",
+                                      11, &rp, sizeof(rp));
+        };
+    }
+    const auto fault = log.next;
+    REQUIRE(init != nullptr);
+    REQUIRE(mgr->init_plugin("plug", init) == -1);
+    CHECK(log.next == log_copy_state::none);
+    CHECK(log.messages.find("Object registration bookkeeping failed") != std::string::npos);
+    CHECK(log.messages.find("test.object") != std::string::npos);
+    if (fault == log_copy_state::standard)
+        CHECK(log.messages.find("logger copy failed") != std::string::npos);
+    if (fault == log_copy_state::unknown)
+        CHECK(log.messages.find("desc(") == std::string::npos);
+    CHECK(notifications == 0);
+    CHECK(mgr->unload("plug") == MGEC__NOENT);
+    REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+    REQUIRE(mgr->unload("plug") == 0);
+    CHECK(notifications == 2);
+}
 
 TEST_CASE("manager - an exception from create_adapt destroys the object once", "[manager][create]")
 {
@@ -1838,23 +2041,18 @@ TEST_CASE("manager - every allocation failure during create_object destroys the 
     {
         r02_reset_counters();
 
-        g_alloc_counter = 0;
-        g_alloc_fail_at = fail_at;
-        g_alloc_armed   = true;
-
         std::shared_ptr<r02_adapter> obj;
         mmp::manager::errno_t ec = 0;
         bool threw = false;
 
         try {
+            scoped_allocation_failure fail(fail_at);
             std::tie(obj, ec) = mgr->create_object("r02.object", "plug_r02", app,
                                                    r02_factory::instance());
         }
         catch (const std::bad_alloc&) {
             threw = true;
         }
-        g_alloc_armed = false;
-
         const bool handed_out = (obj != nullptr);
         if (obj)
             obj.reset();   // include the release of a handed out object in the counts

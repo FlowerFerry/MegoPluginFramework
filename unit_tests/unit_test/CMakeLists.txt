@@ -114,6 +114,7 @@ set(SRC_FILES
     test_object_adapter.cpp
     test_plugin_registrar.cpp
     test_manager.cpp
+    test_manager_internal.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})
@@ -153,6 +154,7 @@ target_include_directories(mgpf_test_c_plugin PRIVATE
     $<TARGET_PROPERTY:${MEMESTRING_PROJECT_NAME},INTERFACE_INCLUDE_DIRECTORIES>)
 add_dependencies(${PROJECT_NAME} mgpf_test_c_plugin)
 target_compile_definitions(${PROJECT_NAME} PRIVATE
+    MGPF_ENABLE_TEST_ACCESS
     MGPF_TEST_C_PLUGIN_PATH="$<TARGET_FILE:mgpf_test_c_plugin>")
 
 if (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")

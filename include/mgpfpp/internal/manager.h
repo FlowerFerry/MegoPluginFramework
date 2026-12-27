@@ -127,7 +127,10 @@ namespace internal {
 		}
 
 	private:
-		
+#ifdef MGPF_ENABLE_TEST_ACCESS
+		friend struct manager_test_access;
+#endif
+
 		inline void __provide_log(mgpf_loglvl_e, const mm::string_view&);
 		inline MemeInteger_t __provide_invoke(const mm::string_view& _name, void *  _param);
 
@@ -419,6 +422,9 @@ namespace internal {
 			__function&& _fn) const;
 
 	private:
+#ifdef MGPF_ENABLE_TEST_ACCESS
+		friend struct manager_test_access;
+#endif
 
 		//! @brief Private: use manager::create(). A stack instance would make
 		//! weak_from_this() empty and leak every plugin reference.
