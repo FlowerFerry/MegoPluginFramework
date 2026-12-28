@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -965,6 +966,42 @@ TEST_CASE("manager - busy unload does not notify and keeps the plugin usable", "
     REQUIRE(uninstalled == 1);
 }
 
+TEST_CASE("manager - the last destroy callback must finish before unload",
+          "[manager][create][callback]")
+{
+    static std::promise<void> entered, proceed;
+    entered = std::promise<void>{};
+    proceed = std::promise<void>{};
+    auto ready = entered.get_future();
+    auto init = [](const mgpf_init_params* params, mmint_t, mgpf_exit_func_ptr* out) {
+        mgpf_register_params_t reg{(const MemeByte_t*)"test.type", 9, test_create_func,
+            [](void* p) -> MemeInteger_t {
+                entered.set_value();
+                proceed.get_future().wait_for(std::chrono::seconds(5));
+                return test_destroy_func(p);
+            }};
+        *out = test_exit_func;
+        return params->register_object(params->manage_services->manage,
+            (const MemeByte_t*)"test.object", 11, &reg, sizeof(reg));
+    };
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug", init) == 0);
+    mmp::app_service_adapter app;
+    auto [obj, ec] = mgr->create_object("test.object", "plug", app, test_factory::instance());
+    REQUIRE(ec == 0);
+    REQUIRE(obj != nullptr);
+
+    std::thread worker([held = std::move(obj)]() mutable { held.reset(); });
+    const auto status = ready.wait_for(std::chrono::seconds(5));
+    const auto during = mgr->unload("plug");
+    proceed.set_value();
+    worker.join();
+    REQUIRE(status == std::future_status::ready);
+    CHECK(during == MGEC__BUSY);
+    CHECK(mgr->unload("plug") == 0);
+}
+
 TEST_CASE("manager - unload with timeout waits for the last object", "[manager][callback]")
 {
     auto mgr = mmp::manager::create();
@@ -1508,6 +1545,81 @@ TEST_CASE("manager - destroy callback throwing is caught", "[manager][create]")
     REQUIRE(g_throwing_destroy_calls == 1);
     REQUIRE(logs.find("Plugin destroy callback threw") != std::string::npos);
 
+    REQUIRE(mgr->unload("plug_td") == 0);
+}
+
+TEST_CASE("manager - a factory changing plugins pins the selected instance",
+          "[manager][create][callback]")
+{
+    mmx::string_view plugin("first");
+    struct selecting_factory : test_factory
+    {
+        mmx::string_view& id;
+        explicit selecting_factory(mmx::string_view& target) : id(target) {}
+        mmx::string app_type() const override
+        {
+            id = mmx::string_view("second");
+            return test_factory::app_type();
+        }
+    } factory(plugin);
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("first", good_plugin_init) == 0);
+    REQUIRE(mgr->init_plugin("second", good_plugin_init) == 0);
+    mmp::app_service_adapter app;
+    mmp::iplugin* raw = nullptr;
+    REQUIRE(mgr->create_object_ptr("test.object", plugin, app, factory, raw) == 0);
+    REQUIRE(raw != nullptr);
+    CHECK(mgr->unload("first") == 0);
+    CHECK(mgr->unload("second") == MGEC__BUSY);
+    REQUIRE(factory.destroy_adapt(raw) == 0);
+    CHECK(mgr->unload("second") == 0);
+}
+
+TEST_CASE("manager - deferred destroy logs the request IDs seen after validation",
+          "[manager][create][log]")
+{
+    const bool change_plugin = GENERATE(false, true);
+    mmx::string_view plugin("plug_td"), object("td.object");
+    auto& requested = change_plugin ? plugin : object;
+    struct rebinding_factory : throwing_destroy_factory
+    {
+        mmx::string_view& id;
+        std::string bytes = "validated";
+        mutable int calls = 0;
+
+        explicit rebinding_factory(mmx::string_view& target) : id(target) {}
+        mmx::string app_type() const override
+        {
+            // The first call checks the registered type before object lookup.
+            if (++calls == 2)
+                id = mmx::string_view(bytes.data(), bytes.size());
+            return throwing_destroy_factory::app_type();
+        }
+    } factory(requested);
+
+    std::string error;
+    auto mgr = mmp::manager::create();
+    mgr->set_log_callback([&](mgpf_loglvl_e level, const mmx::string_view& text) {
+        if (level == mgpf_loglvl_error)
+            error.assign(text.data(), text.size());
+    });
+    REQUIRE(mgr->init_plugin("plug_td", throwing_destroy_plugin_init) == 0);
+    mmp::app_service_adapter app;
+    mmp::iplugin* raw = nullptr;
+    g_throwing_destroy_calls = 0;
+    REQUIRE(mgr->create_object_ptr(object, plugin, app, factory, raw) == 0);
+    REQUIRE(raw != nullptr);
+    CHECK(requested == "validated");
+
+    // Neither the caller's view nor its backing bytes survive unchanged.
+    requested = mmx::string_view("later");
+    factory.bytes[0] = 'X';
+    CHECK(factory.destroy_adapt(raw) == 0);
+    CHECK(g_throwing_destroy_calls == 1);
+    const char* expected = change_plugin ? "plugin(validated) object(td.object)"
+                                         : "plugin(plug_td) object(validated)";
+    CHECK(error.find(expected) != std::string::npos);
     REQUIRE(mgr->unload("plug_td") == 0);
 }
 

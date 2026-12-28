@@ -6,6 +6,7 @@
 #include "object_adapter.h"
 #include "ref_counter.h"
 
+#include <atomic>
 #include <cstring>
 
 #include <tuple>
@@ -234,11 +235,11 @@ namespace internal {
 
 	struct __object_instance
 	{
-
-
 		mm::string id_;
-		std::function<mgpf_create_func_t > cfunc_;
-		std::function<mgpf_destroy_func_t> dfunc_;
+		// Registration supplies non-null C callbacks. The instance pins
+		// their module for as long as either function can be invoked.
+		mgpf_create_func_ptr cfunc_ = nullptr;
+		mgpf_destroy_func_ptr dfunc_ = nullptr;
 		std::shared_ptr<mg::os::dynamic_library> dylib_;
 	};
     typedef std::shared_ptr<__object_instance> __object_instance_ptr;
@@ -304,9 +305,17 @@ namespace internal {
         typedef mm::string_view object_id_view_t;
 		typedef std::unordered_map<object_id_view_t, __object_instance_ptr > objects_t;
 		
-		__plugin_instance():
-			ref_counter_(0)
-		{}
+		// New pins and the idle check run under the manager mutex. Only
+		// releases can race with that check, and they can only lower the
+		// count. Keep the release after the plugin callback has returned.
+		void release_object() noexcept
+		{
+			auto count = active_objects_.load();
+			// Preserve the old counter's lower bound even on an extra release.
+			while (count != 0 && !active_objects_.compare_exchange_weak(count, count - 1)) {
+				// A concurrent change refreshed count. Retry with that value.
+			}
+		}
 
 		~__plugin_instance() 
 		{
@@ -321,7 +330,7 @@ namespace internal {
 		}
 
 		mm::string id_;
-		ref_counter<std::mutex> ref_counter_;
+		std::atomic<std::size_t> active_objects_{0};
 		std::shared_ptr<mg::os::dynamic_library> dylib_;
 		std::function<mgpf_exit_func_t> exit_func_;
 
@@ -430,7 +439,9 @@ namespace internal {
 		//! weak_from_this() empty and leak every plugin reference.
 		manager();
 
-		inline void __deref_plugin(const std::shared_ptr<__plugin_instance>& _inst);
+		static integer_t __destroy_object(void* object, mgpf_destroy_func_ptr destroy,
+			const __plugin_instance_ptr& plugin, const std::weak_ptr<manager>& owner,
+			const mm::string& plugin_id, const mm::string& object_id);
 
 		inline errno_t __remove_plugin(const mm::string_view& _plugin_id);
 
@@ -464,6 +475,10 @@ namespace internal {
 		inline errno_t __initialize_plugin(const mm::string& _plugin_id,
 			mgpf_init_func_ptr _func, plugin_parameter::objects_t* _restore_objects);
 
+        // The caller owns the loading state and the empty rollback table.
+        errno_t __resume_claimed(const plugin_param_ptr& params,
+            plugin_parameter::objects_t& restore_objects);
+
 		//! @brief Tear down one instance: run its exit callback, drop its
 		//!        objects and the instance itself, then finish a pause or
 		//!        keep the unloading gate closed for notifications.
@@ -478,10 +493,23 @@ namespace internal {
 			const mm::string_view& _id, const __plugin_instance_ptr& _inst,
 			plugin_status_t _final_status);
 
-        const_object_param_ptr __find_object_param_sync(
-			const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id);
-        __object_instance_ptr __find_object_instance_sync(
-            const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id);
+		// Pin a loaded instance and the matching immutable object metadata.
+		// When a factory changes the selection, transfer the existing pin.
+		errno_t __pin_object(const plugin_id_view_t& plugin_id, const object_id_view_t& object_id,
+			__plugin_instance_ptr& plugin, const_object_param_ptr& parameter);
+
+		template<typename... Args>
+		void __logf(mgpf_loglvl_e level, const char* format, Args... args)
+		{
+			__log(level, mm::c_format(256, format, args...));
+		}
+
+		void __warn_ids(const char* format, const mm::string_view& first,
+			const mm::string_view& second)
+		{
+			__logf(mgpf_loglvl_warning, format,
+				first.to_string().data(), second.to_string().data());
+		}
 
 		inline void __log(mgpf_loglvl_e, const mm::string_view&);
 		
@@ -620,18 +648,18 @@ namespace internal {
 			ret = _func(&provide_init_params, sizeof(provide_init_params), &efunc);
 		}
 		catch (...) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
-				"plugin initialization function throws an unknown exception and plugin id(%s)", _plugin_id.data()));
+			__logf(mgpf_loglvl_error,
+				"plugin initialization function throws an unknown exception and plugin id(%s)", _plugin_id.data());
 			return -1;
 		}
 		if (ret != 0) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
-				"plugin initialization function failed and plugin id(%s), errcode(%d)", _plugin_id.data(), int(ret)));
+			__logf(mgpf_loglvl_error,
+				"plugin initialization function failed and plugin id(%s), errcode(%d)", _plugin_id.data(), int(ret));
 			return ret;
 		}
 		if (!efunc) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
-				"the plugin initialization process did not find the exit function and plugin id(%s)", _plugin_id.data()));
+			__logf(mgpf_loglvl_error,
+				"the plugin initialization process did not find the exit function and plugin id(%s)", _plugin_id.data());
 			return -1;
 		}
 		
@@ -642,8 +670,8 @@ namespace internal {
 			auto piit = plugin_insts_.find(_plugin_id);
 			if (piit == plugin_insts_.end()) {
                 locker.unlock();
-                __log(mgpf_loglvl_error, mm::c_format(256,
-                    "the plugin initialization process did not find the plugin instance and plugin id(%s)", _plugin_id.data()));
+                __logf(mgpf_loglvl_error,
+                    "the plugin initialization process did not find the plugin instance and plugin id(%s)", _plugin_id.data());
                 return -1;
 			}
 			piit->second->exit_func_ = efunc;
@@ -651,8 +679,8 @@ namespace internal {
             auto ppit = plugin_params_.find(_plugin_id);
             if (ppit == plugin_params_.end()) {
                 locker.unlock();
-                __log(mgpf_loglvl_error, mm::c_format(256,
-                    "the plugin initialization process did not find the plugin parameter and plugin id(%s)", _plugin_id.data()));
+                __logf(mgpf_loglvl_error,
+                    "the plugin initialization process did not find the plugin parameter and plugin id(%s)", _plugin_id.data());
                 return -1;
             }
 
@@ -667,8 +695,8 @@ namespace internal {
 			}
 			
 			locker.unlock();
-			__log(mgpf_loglvl_warning, mm::c_format(256,
-				"The plugin(%s) has not successfully registered any objects", _plugin_id.data()));
+			__logf(mgpf_loglvl_warning,
+				"The plugin(%s) has not successfully registered any objects", _plugin_id.data());
 			return (MGEC__CANCELED);
 		} while (0);
 		// Host loaded notifications run while the plugin is still `loading`:
@@ -693,14 +721,14 @@ namespace internal {
 						cb_it.second(_plugin_id, entry.first);
 				}
 				catch (std::exception & ex) {
-					__log(mgpf_loglvl_warning, mm::c_format(256,
+					__logf(mgpf_loglvl_warning,
 						"Throw an exception when executing a loaded callback. desc(%s), callback name(%s)",
-						ex.what(), cb_it.second.target_type().name()));
+						ex.what(), cb_it.second.target_type().name());
 				}
 				catch (...) {
-					__log(mgpf_loglvl_warning, mm::c_format(256,
+					__logf(mgpf_loglvl_warning,
 						"Throw an unknown exception when executing a loaded callback. callback name(%s)",
-						cb_it.second.target_type().name()));
+						cb_it.second.target_type().name());
 				}
 			}
 			
@@ -726,8 +754,8 @@ namespace internal {
 			std::lock_guard<std::mutex> lock(mtx_);
 			auto it = plugin_params_.find(_plugin_id);
 			if (it != plugin_params_.end()) {
-				__log(mgpf_loglvl_warning, mm::c_format(256,
-					"Register the same ID(%s) repeatedly", _plugin_id.data()));
+				__logf(mgpf_loglvl_warning,
+					"Register the same ID(%s) repeatedly", _plugin_id.data());
 				return (MGEC__EXIST);
 			}
 
@@ -751,17 +779,17 @@ namespace internal {
 		mm::string err;
 		auto dylib = mg::os::dynamic_library::load(_path, err, true);
 		if (!dylib) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
+			__logf(mgpf_loglvl_error,
 				"Load dynamic library failed, msg(%s), file path(%s)",
-				err.data(), _path.data()));
+				err.data(), _path.data());
 			return -1;
 		}
 
 		auto func = (dylib->get_symbol<mgpf_init_func_t>(init_func_name_.data()));
 		if (!func) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
+			__logf(mgpf_loglvl_error,
 				"Dynamic library without the necessary initialization function 'plugin initialize'"
-				"file(%s)", _path.data()));
+				"file(%s)", _path.data());
 			return -1;
 		}
 
@@ -784,8 +812,8 @@ namespace internal {
 
 		auto ret = __initialize_plugin(pi->id_, func, nullptr);
 		if (ret != 0) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
-				"Initialize plugin error. file(%s)", _path.data()));
+			__logf(mgpf_loglvl_error,
+				"Initialize plugin error. file(%s)", _path.data());
 			return ret;
 		}
 
@@ -839,6 +867,12 @@ namespace internal {
         auto params = pit->second;
         locker.unlock();
 
+        return __resume_claimed(params, restore_objects);
+	}
+
+    inline manager::errno_t manager::__resume_claimed(const plugin_param_ptr& params,
+        plugin_parameter::objects_t& restore_objects)
+    {
         // Until initialization takes over, this private version still owns
         // the paused table. Release the claim even if setup throws.
         auto restorePaused = mg::util::scope_cleanup__create([&] {
@@ -852,17 +886,17 @@ namespace internal {
         mm::string err;
         auto dylib = mg::os::dynamic_library::load(params->path_, err, true);
         if (!dylib) {
-            __log(mgpf_loglvl_error, mm::c_format(256,
+            __logf(mgpf_loglvl_error,
                 "Load dynamic library failed, msg(%s), file path(%s)",
-                err.data(), params->path_.data()));
+                err.data(), params->path_.data());
             return (MGEC__NOENT);
         }
 		
         auto func = (dylib->get_symbol<mgpf_init_func_t>(init_func_name_.data()));
         if (!func) {
-            __log(mgpf_loglvl_error, mm::c_format(256,
+            __logf(mgpf_loglvl_error,
                 "Dynamic library without the necessary initialization function; "
-                "file(%s)", params->path_.data()));
+                "file(%s)", params->path_.data());
             return (MGEC__NOENT);
         }
 		
@@ -906,8 +940,8 @@ namespace internal {
         restorePaused.cancel();
         auto ret = __initialize_plugin(pi->id_, func, &restore_objects);
         if (ret != 0) {
-            __log(mgpf_loglvl_error, mm::c_format(256,
-                "Initialize plugin error. file(%s)", params->path_.data()));
+            __logf(mgpf_loglvl_error,
+                "Initialize plugin error. file(%s)", params->path_.data());
             return ret;
         }
 		
@@ -922,7 +956,7 @@ namespace internal {
 		// The idle decision and the create gate share one lock acquisition:
 		// create_object_ptr checks the status and increments the ref count
 		// under this mutex.
-		const bool idle = _inst->ref_counter_.is_meet(_locker);
+		const bool idle = _inst->active_objects_.load() == 0;
 		if (!idle) {
 			_locker.unlock();
 			return false;
@@ -951,12 +985,12 @@ namespace internal {
 			exit_ret = exit_func ? exit_func() : 0;
 		}
 		catch (...) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
-				"Plugin exit callback threw an exception; plugin id(%s)", _id.data()));
+			__logf(mgpf_loglvl_error,
+				"Plugin exit callback threw an exception; plugin id(%s)", _id.data());
 		}
 		if (exit_ret) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
-				"Plugin exit failed; plugin id(%s)", _id.data()));
+			__logf(mgpf_loglvl_error,
+				"Plugin exit failed; plugin id(%s)", _id.data());
 		}
 
 		_locker.lock();
@@ -1084,6 +1118,74 @@ namespace internal {
 		user_handles_[mm::string{ _type.data(), _type.size(), mm::string_storage_t::large }] = uh;
 	}
 
+	inline manager::errno_t manager::__pin_object(const plugin_id_view_t& plugin_id,
+		const object_id_view_t& object_id, __plugin_instance_ptr& plugin,
+		const_object_param_ptr& parameter)
+	{
+		std::unique_lock<std::mutex> locker(mtx_);
+		auto missing = [&](errno_t code = -1) {
+			if (locker.owns_lock())
+				locker.unlock();
+			__warn_ids("The plugin(%s) object(%s) was not found", plugin_id, object_id);
+			return code;
+		};
+		bool resumed = false;
+		for (;;) {
+			const bool observable = object_id.storage_type() == mm::string_storage_t::user ||
+				plugin_id.storage_type() == mm::string_storage_t::user;
+			auto pit = plugin_params_.find(plugin_id);
+			if (pit == plugin_params_.end() || !pit->second)
+				return missing();
+
+			const auto& objects = pit->second->objects_;
+			auto entry = objects.find(object_id);
+			if (entry == objects.end() || !entry->second)
+				return missing();
+
+			// Reading user-backed bytes can synchronously rebind the caller's
+			// plugin view. Ordinary views need no second lookup under this lock.
+			const auto& params = pit->second;
+			if (observable && plugin_params_.find(plugin_id) != pit)
+				return missing();
+
+			if (params->status_ == plugin_status_t::paused && !resumed && !plugin) {
+				// Check membership before loading. Initialization may replace
+				// the registration, so resolve both IDs again afterwards.
+				locker.unlock();
+				auto ec = resume(plugin_id);
+				if (ec)
+					return missing(ec);
+				locker.lock();
+				resumed = true;
+				continue;
+			}
+			if (params->status_ != plugin_status_t::loaded)
+				return missing();
+
+			// Use the table's stable key. A user data accessor can rebind the
+			// caller's view even while the preceding lookup is completing.
+			auto it = plugin_insts_.find(pit->first);
+			if (it == plugin_insts_.end() || !it->second) {
+				locker.unlock();
+				__logf(mgpf_loglvl_warning, "The plugin(%s) was not found",
+					plugin_id.to_string().data());
+				return -1;
+			}
+
+			// A reentrant selection must still match the type already checked.
+			if (parameter && parameter->app_type_ != entry->second->app_type_)
+				return missing();
+			if (plugin != it->second) {
+				++it->second->active_objects_;
+				if (plugin)
+					plugin->release_object();
+				plugin = it->second;
+			}
+			parameter = entry->second;
+			return 0;
+		}
+	}
+
 	inline manager::errno_t manager::create_object_ptr(
 		const mm::string_view & _object_id,
 		const mm::string_view & _plugin_id,
@@ -1092,70 +1194,13 @@ namespace internal {
 	)
 	{
 		_object = nullptr;
-		auto log_missing = [&] {
-			__log(mgpf_loglvl_warning, mm::c_format(256,
-				"The plugin(%s) object(%s) was not found",
-				_plugin_id.to_string().data(), _object_id.to_string().data()));
-		};
-
-		std::unique_lock<std::mutex> locker(mtx_);
-		
-        auto objparam = __find_object_param_sync(_plugin_id, _object_id);
-        if (!objparam) {
-            locker.unlock();
-            log_missing();
-            return -1;
-        }
-		
-		// Take a fresh view for each lookup. A caller may rebind its view
-		// during a callback, and the tables never retain a lookup key.
-		auto paramit = plugin_params_.find(plugin_id_view_t{_plugin_id});
-		if (paramit == plugin_params_.end()) {
-			locker.unlock();
-			log_missing();
-			return -1;
-		}
-
-        const auto status = paramit->second->status_;
-        if (status != plugin_status_t::loaded &&
-            status != plugin_status_t::paused) {
-            // loading / pausing / unloading: the create gate is closed.
-            locker.unlock();
-            log_missing();
-            return -1;
-        }
-		
-		std::shared_ptr<__plugin_instance> pluinst;
-		auto pluit = plugin_insts_.find(plugin_id_view_t{_plugin_id});
-		if (pluit != plugin_insts_.end())
-			pluinst = pluit->second;
-		
-		if (!pluinst) {
-            locker.unlock();
-			// If it is a statically registered plugin, it will not be executed here
-
-            auto ec = resume(_plugin_id);
-            if (ec) {
-                log_missing();
-                return ec;
-            }
-            locker.lock();
-            pluit = plugin_insts_.find(plugin_id_view_t{_plugin_id});
-            if (pluit != plugin_insts_.end())
-                pluinst = pluit->second;
-		}
-		if (pluinst == nullptr)
-		{
-			locker.unlock();
-			__log(mgpf_loglvl_warning, mm::c_format(256,
-				"The plugin(%s) was not found",
-				_plugin_id.to_string().data()));
-			return -1;
-		}
-		pluinst->ref_counter_.increment(locker);
-		locker.unlock();
-		auto decrementCleanup = megopp::util::scope_cleanup__create([&] { 
-			pluinst->ref_counter_.decrement(locker); 
+		__plugin_instance_ptr pluinst;
+		const_object_param_ptr objparam;
+		auto ec = __pin_object(_plugin_id, _object_id, pluinst, objparam);
+		if (ec)
+			return ec;
+		auto decrementCleanup = megopp::util::scope_cleanup__create([&] {
+			pluinst->release_object();
 		});
 
 		if (_adapter.app_type() != objparam->app_type_)
@@ -1164,14 +1209,20 @@ namespace internal {
 			return -1;
 		}
 
-		locker.lock();
-		auto objinst = __find_object_instance_sync(_plugin_id, _object_id);
-		locker.unlock();
+		// The virtual call may have rebound either view. A successful pin
+		// prevents teardown and registration is closed while loaded, so the
+		// selected instance's table can be read without the manager lock.
+		if ((_plugin_id != pluinst->id_ || _object_id != objparam->id_) &&
+			__pin_object(_plugin_id, _object_id, pluinst, objparam) != 0)
+			return -1;
 
-		if (!objinst) {
-			log_missing();
+		const auto& objects = pluinst->objects_;
+		auto it = objects.find(_object_id);
+		if (it == objects.end() || !it->second) {
+			__warn_ids("The plugin(%s) object(%s) was not found", _plugin_id, _object_id);
 			return -1;
 		}
+		const auto& objinst = it->second;
 
 		mgpf_obj_params_t object_params;
 
@@ -1191,9 +1242,9 @@ namespace internal {
 				catch (...) {
 					// Plugin-module exception: report host-owned identifiers only.
 					try {
-						__log(mgpf_loglvl_warning, mm::c_format(256,
+						__warn_ids(
 							"Plugin destroy callback threw an exception; plugin(%s) object(%s)",
-							_plugin_id.to_string().data(), _object_id.to_string().data()));
+							_plugin_id, _object_id);
 					}
 					catch (...) {
 					}
@@ -1201,68 +1252,57 @@ namespace internal {
 			}
 		});
 		try {
-			object = objinst->cfunc_(&object_params, sizeof(mgpf_obj_params_t)
-			);
+			object = objinst->cfunc_(&object_params, sizeof(mgpf_obj_params_t));
 		}
 		catch (...) {
-			__log(mgpf_loglvl_warning, mm::c_format(256,
+			__warn_ids(
 				"Throw an exception when creating an plugin(%s) object(%s)",
-				_plugin_id.to_string().data(), _object_id.to_string().data()));
+				_plugin_id, _object_id);
 			return -1;
 		}
 		if (!object) {
-			__log(mgpf_loglvl_warning, mm::c_format(256,
+			__warn_ids(
 				"The plugin(%s) object(%s) creation failed",
-				_plugin_id.to_string().data(), _object_id.to_string().data()));
+				_plugin_id, _object_id);
 			return -1;
 		}
 		auto pointer = reinterpret_cast<mgpf_plugin_t*>(object);
 
 		if (plugin_valid_fn_(pointer, _adapter.app_type().bytes(), _adapter.app_type().size()) != 0)
 		{
-			__log(mgpf_loglvl_warning, mm::c_format(256,
+			__warn_ids(
 				"Plugin(%s) object(%s) verification failed",
-				_plugin_id.to_string().data(), _object_id.to_string().data()));
+				_plugin_id, _object_id);
 			return -1;
 		}
 
-		std::function<mgpf_destroy_func_t> destroy_catch_func = 
-			[dfunc = objinst->dfunc_, pluinst, w = weak_from_this(),
-			 plugin_id = _plugin_id.to_string(),
-			 object_id = _object_id.to_string()](void* _p)->integer_t
-		{
-			MEGOPP_UTIL__ON_SCOPE_CLEANUP([&] 
-			{
-				auto m = w.lock();
-				if (m)
-					m->__deref_plugin(pluinst);
-			});
-
-			try {
-				return dfunc(_p);
-			}
-			catch (...) {
-				// Plugin-module exception: never inspect what()/typeid here.
-				if (auto m = w.lock()) {
-					try {
-						m->__log(mgpf_loglvl_error, mm::c_format(256,
-							"Plugin destroy callback threw an exception; plugin(%s) object(%s)",
-							plugin_id.data(), object_id.data()));
-					}
-					catch (...) {
-					}
-				}
-				return -1;
-			}
-		};
+		// The callback can outlive the manager and the caller's buffers.
+		// Reuse immutable IDs only when they still match after all callbacks.
+		// User storage may have observable accessors and lifetime hooks.
+		std::function<mgpf_destroy_func_t> destroy_catch_func;
+		if (_plugin_id.storage_type() != mm::string_storage_t::user &&
+			_object_id.storage_type() != mm::string_storage_t::user &&
+			pluinst->id_.storage_type() != mm::string_storage_t::user &&
+			_plugin_id == pluinst->id_ && _object_id == objinst->id_) {
+			destroy_catch_func = [pluinst, objinst, owner = weak_from_this()](void* p) {
+				return __destroy_object(p, objinst->dfunc_, pluinst, owner,
+					pluinst->id_, objinst->id_);
+			};
+		}
+		else {
+			destroy_catch_func = [destroy = objinst->dfunc_, pluinst, owner = weak_from_this(),
+				plugin_id = _plugin_id.to_string(), object_id = _object_id.to_string()](void* p) {
+				return __destroy_object(p, destroy, pluinst, owner, plugin_id, object_id);
+			};
+		}
 
 		_object = (_adapter.create_adapt(object, destroy_catch_func));
 		if (!_object) {
 			// The adapter factory failed: report an error and let the cleanup
 			// guards release the plugin object and the plugin reference.
-			__log(mgpf_loglvl_warning, mm::c_format(256,
+			__warn_ids(
 				"The plugin(%s) object(%s) adapter creation failed",
-				_plugin_id.to_string().data(), _object_id.to_string().data()));
+				_plugin_id, _object_id);
 			return -1;
 		}
 
@@ -1325,7 +1365,7 @@ namespace internal {
         object_cleanup.cancel();
 
         std::shared_ptr<typename __object_factory::derive_adapter_t> sp(std::move(holder));
-        return std::make_tuple(sp, errno_t(0));
+        return std::make_tuple(std::move(sp), errno_t(0));
 	}
 
 	template<typename __object_factory, typename __function, bool __is_return_bool>
@@ -1396,9 +1436,31 @@ namespace internal {
         }
 	}
 
-	inline void manager::__deref_plugin(const std::shared_ptr<__plugin_instance>& _inst)
+	inline manager::integer_t manager::__destroy_object(void* object, mgpf_destroy_func_ptr destroy,
+		const __plugin_instance_ptr& plugin, const std::weak_ptr<manager>& owner,
+		const mm::string& plugin_id, const mm::string& object_id)
 	{
-		_inst->ref_counter_.decrement(mtx_);
+		MEGOPP_UTIL__ON_SCOPE_CLEANUP([&]
+		{
+			plugin->release_object();
+		});
+
+		try {
+			return destroy(object);
+		}
+		catch (...) {
+			// Plugin-module exception: never inspect what()/typeid here.
+			if (auto m = owner.lock()) {
+				try {
+					m->__logf(mgpf_loglvl_error,
+						"Plugin destroy callback threw an exception; plugin(%s) object(%s)",
+						plugin_id.data(), object_id.data());
+				}
+				catch (...) {
+				}
+			}
+			return -1;
+		}
 	}
 
 	inline void manager::__set_plugin_status_locked(const mm::string_view& _plugin_id,
@@ -1435,14 +1497,14 @@ namespace internal {
 						it.second(_plugin_id, o.first);
 					}
 					catch (std::exception& ex) {
-						__log(mgpf_loglvl_warning, mm::c_format(256,
+						__logf(mgpf_loglvl_warning,
 							"Uninstall callback threw an exception; desc(%s), plugin(%s) object(%s)",
-							ex.what(), _plugin_id.data(), o.first.data()));
+							ex.what(), _plugin_id.data(), o.first.data());
 					}
 					catch (...) {
-						__log(mgpf_loglvl_warning, mm::c_format(256,
+						__logf(mgpf_loglvl_warning,
 							"Uninstall callback threw an unknown exception; plugin(%s) object(%s)",
-							_plugin_id.data(), o.first.data()));
+							_plugin_id.data(), o.first.data());
 					}
 				}
 			}
@@ -1481,8 +1543,8 @@ namespace internal {
 			}
 			catch (...) {
 				try {
-					__log(mgpf_loglvl_error, mm::c_format(256,
-						"Plugin exit callback threw an exception; plugin id(%s)", _plugin_id.data()));
+					__logf(mgpf_loglvl_error,
+						"Plugin exit callback threw an exception; plugin id(%s)", _plugin_id.data());
 				}
 				catch (...) {
 					// Logging may itself have triggered this scope cleanup.
@@ -1576,34 +1638,6 @@ namespace internal {
         return 0;
 	}
 
-	inline const_object_param_ptr manager::__find_object_param_sync(
-		const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id)
-	{
-        auto ppit = plugin_params_.find(_plugin_id);
-        if (ppit == plugin_params_.end())
-            return nullptr;
-        
-		auto opit = ppit->second->objects_.find(_object_id);
-        if (opit == ppit->second->objects_.end())
-            return nullptr;
-		
-        return opit->second;
-	}
-	
-	inline __object_instance_ptr manager::__find_object_instance_sync(
-		const plugin_id_view_t& _plugin_id, const object_id_view_t& _object_id)
-	{
-        auto piit = plugin_insts_.find(_plugin_id);
-        if (piit == plugin_insts_.end())
-            return nullptr;
-		
-        auto oiit = piit->second->objects_.find(_object_id);
-        if (oiit == piit->second->objects_.end())
-            return nullptr;
-
-        return oiit->second;
-	}
-
 	inline void manager::__log(mgpf_loglvl_e _lvl, const mm::string_view & _sv)
 	{
 		// Copy the handler under the lock and invoke the copy without it: the
@@ -1625,8 +1659,8 @@ namespace internal {
 	inline void manager::__provide_log(
 		const mm::string_view & _plugin_id, mgpf_loglvl_e _lvl, const mm::string_view & _sv)
 	{
-		__log(_lvl, mm::c_format(256, "[%s] %s", 
-			_plugin_id.to_string().data(), _sv.to_string().data()));
+		__logf(_lvl, "[%s] %s",
+			_plugin_id.to_string().data(), _sv.to_string().data());
 	}
 
 	inline manager::integer_t manager::__provide_invoke(
@@ -1700,11 +1734,11 @@ namespace internal {
 		if (MEGO__GET_VERSION_MAJOR(_info->version) != MEGO__GET_VERSION_MAJOR(version)
 			|| MEGO__GET_VERSION_MINOR(_info->version) > MEGO__GET_VERSION_MINOR(version))
 		{
-			__log(mgpf_loglvl_error, mm::c_format(256,
+			__logf(mgpf_loglvl_error,
 				"Plugin uses framework version incompatibility, "
 				"plugin use framework version(%lld), current framework version(%lld), plugin id(%s)",
 				int64_t(_info->version), int64_t(version), _plugin_id.to_string().data()
-			));
+			);
 			return -1;
 		}
 
@@ -1740,18 +1774,18 @@ namespace internal {
 			return (MGEC__INVAL);
 		if (!_params->app_type || _params->app_type_slen == 0)
 		{
-			__log(mgpf_loglvl_warning, mm::c_format(256,
+			__warn_ids(
 				"The object(%s) registered by the plugin(%s) has an invalid application type",
-				_object_id.to_string().data(), _plugin_id.to_string().data()));
+				_object_id, _plugin_id);
 			return (MGEC__INVAL);
 		}
 
 		try {
 			if (!_params->create_func || !_params->destroy_func)
 			{
-				__log(mgpf_loglvl_warning, mm::c_format(256,
+				__warn_ids(
 					"The object(%s) creation function or destruction function registered by the plugin(%s) is empty",
-					_object_id.to_string().data(), _plugin_id.to_string().data()));
+					_object_id, _plugin_id);
 				return (MGEC__INVAL);
 			}
 
@@ -1766,9 +1800,9 @@ namespace internal {
 			const bool missing_params = ppit == plugin_params_.end() || !ppit->second;
 			if (missing_params || piit == plugin_insts_.end() || !piit->second) {
 				locker.unlock();
-				__log(mgpf_loglvl_error, mm::c_format(256,
+				__logf(mgpf_loglvl_error,
 					"Missing %s during registration for plugin(%s)",
-					missing_params ? "plugin parameter" : "plugin instance", _plugin_id.to_string().data()));
+					missing_params ? "plugin parameter" : "plugin instance", _plugin_id.to_string().data());
 				return -1;
 			}
 
@@ -1779,9 +1813,9 @@ namespace internal {
 
 			if (params.objects_.find(_object_id) != params.objects_.end()) {
 				locker.unlock();
-				__log(mgpf_loglvl_warning, mm::c_format(256,
+				__warn_ids(
 					"The object(%s) registered by the plugin(%s) is duplicated in this initialization",
-					_object_id.to_string().data(), _plugin_id.to_string().data()));
+					_object_id, _plugin_id);
 				return (MGEC__EXIST);
 			}
 
@@ -1809,15 +1843,15 @@ namespace internal {
 		}
 		catch (std::exception & ex) {
 			// Host-side bookkeeping only: what() is safe here.
-			__log(mgpf_loglvl_error, mm::c_format(256,
+			__logf(mgpf_loglvl_error,
 				"Object registration bookkeeping failed; plugin(%s) object(%s), desc(%s)",
-				_plugin_id.to_string().data(), _object_id.to_string().data(), ex.what()));
+				_plugin_id.to_string().data(), _object_id.to_string().data(), ex.what());
 			return -1;
 		}
 		catch (...) {
-			__log(mgpf_loglvl_error, mm::c_format(256,
+			__logf(mgpf_loglvl_error,
 				"Object registration bookkeeping failed; plugin(%s) object(%s)",
-				_plugin_id.to_string().data(), _object_id.to_string().data()));
+				_plugin_id.to_string().data(), _object_id.to_string().data());
 			return -1;
 		}
 		return 0;
