@@ -385,6 +385,26 @@ struct throwing_factory : public mmp::object_adapter<test_adapter, test_object_h
 // default_plugin_fill_func / default_plugin_valid_func
 // ---------------------------------------------------------------------------
 
+TEST_CASE("plugin_fill/valid - application type headers match the string view ABI",
+          "[plugin_valid]")
+{
+    const MemeByte_t bytes[] = {'a', 0, 0xfe, 0xff, 'z', 0};
+    auto check = [](const MemeByte_t* data, mmint_t length, std::size_t expected_size) {
+        mgpf_plugin_t object{};
+        const auto view = data ? mmx::string_view(data, expected_size) : mmx::string_view{};
+        REQUIRE(mmp::default_plugin_fill_func(&object, sizeof(object), data, length) == 0);
+        CHECK(object.__v1 == static_cast<uint32_t>(std::hash<mmx::string_view>{}(view)));
+        CHECK(object.__v2 == expected_size);
+        CHECK(mmp::default_plugin_valid_func(&object, data, length) == 0);
+    };
+    check(nullptr, 5, 0);
+    check(bytes, -7, 1);
+    check(bytes, 0, 0);
+    check(bytes, 5, 5);
+    std::vector<MemeByte_t> long_type(513, 0xab);
+    check(long_type.data(), 513, 513);
+}
+
 TEST_CASE("plugin_fill/valid - fill then valid passes", "[plugin_valid]")
 {
     mgpf_plugin_t p{};
@@ -824,6 +844,14 @@ TEST_CASE("manager - plugin lookup respects the entire byte span", "[manager][cr
     REQUIRE(ec == 0);
     REQUIRE(object != nullptr);
     CHECK(mgr->unload("plug") == 0);
+    // With one plugin left, the short prefix must still miss.
+    auto [missing, miss] = mgr->create_object("test.object", "plug", app, test_factory::instance());
+    CHECK(miss == -1);
+    CHECK(missing == nullptr);
+    auto [again, ok] = mgr->create_object("test.object", id, app, test_factory::instance());
+    REQUIRE(ok == 0);
+    REQUIRE(again != nullptr);
+    again.reset();
     CHECK(mgr->unload(id) == MGEC__BUSY);
     object.reset();
     CHECK(mgr->unload(id) == 0);
@@ -1522,6 +1550,25 @@ struct throwing_destroy_factory
 
 } // namespace
 
+TEST_CASE("manager - a throwing destroy callback can outlive its diagnostics owner",
+          "[manager][create][callback]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug_td", throwing_destroy_plugin_init) == 0);
+    mmp::app_service_adapter app;
+    auto [obj, ec] = mgr->create_object("td.object", "plug_td", app,
+                                        throwing_destroy_factory::instance());
+    REQUIRE(ec == 0);
+    REQUIRE(obj != nullptr);
+
+    std::weak_ptr<mmp::manager> owner = mgr;
+    mgr.reset();
+    REQUIRE(owner.expired());
+    g_throwing_destroy_calls = 0;
+    obj.reset();
+    CHECK(g_throwing_destroy_calls == 1);
+}
+
 TEST_CASE("manager - destroy callback throwing is caught", "[manager][create]")
 {
     auto mgr = mmp::manager::create();
@@ -1546,6 +1593,55 @@ TEST_CASE("manager - destroy callback throwing is caught", "[manager][create]")
     REQUIRE(logs.find("Plugin destroy callback threw") != std::string::npos);
 
     REQUIRE(mgr->unload("plug_td") == 0);
+}
+
+TEST_CASE("manager - reselecting an object resolves the matching factory and releases metadata",
+          "[manager][create][callback]")
+{
+    auto init = [](const mgpf_init_params* params, mmint_t size, mgpf_exit_func_ptr* out) {
+        mgpfpp::external::plugin_registrar reg(params, size);
+        auto ec = reg.init();
+        if (ec) return ec;
+        auto type = reinterpret_cast<const MemeByte_t*>("test.type");
+        ec = reg.register_object<test_helper>("first", type, 9);
+        if (ec) return ec;
+        *out = test_exit_func;
+        return reg.register_object<counting_helper>("second", type, 9);
+    };
+    mmx::string_view id("first");
+    struct selecting_factory : test_factory
+    {
+        mmx::string_view& id;
+        explicit selecting_factory(mmx::string_view& target) : id(target) {}
+        mmx::string app_type() const override
+        {
+            id = mmx::string_view("second");
+            return test_factory::app_type();
+        }
+    } factory(id);
+
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug", init) == 0);
+    std::weak_ptr<const mmp::object_parameter> selected;
+    mgr->foreach_all_object_parameter(factory, [&](const auto&, const auto& object) {
+        if (object->id() == "second")
+            selected = object;
+    });
+    REQUIRE_FALSE(selected.expired());
+    mmp::app_service_adapter app;
+    mmp::iplugin* raw = nullptr;
+    g_object_created = g_object_destroyed = 0;
+    g_object_fill_type = reinterpret_cast<const MemeByte_t*>("test.type");
+    g_object_fill_length = 9;
+    REQUIRE(mgr->create_object_ptr(id, "plug", app, factory, raw) == 0);
+    REQUIRE(raw != nullptr);
+    CHECK(g_object_created == 1);
+    CHECK(mgr->unload("plug") == MGEC__BUSY);
+    mgr.reset();
+    CHECK(selected.expired());
+    CHECK(g_object_destroyed == 0);
+    CHECK(factory.destroy_adapt(raw) == 0);
+    CHECK(g_object_destroyed == 1);
 }
 
 TEST_CASE("manager - a factory changing plugins pins the selected instance",
@@ -1788,6 +1884,36 @@ TEST_CASE("manager - a second exception while reporting a destroy failure releas
     CHECK(g_throwing_destroy_calls == 1);
     CHECK(log.next == log_copy_state::none);
     CHECK(mgr->unload("plug") == 0);
+}
+
+TEST_CASE("manager - a failed copy of an existing subscriber preserves both callback lists",
+          "[manager][callback]")
+{
+    struct observer
+    {
+        bool& fail;
+        int& calls;
+        observer(bool& flag, int& count) : fail(flag), calls(count) {}
+        observer(const observer& other) : fail(other.fail), calls(other.calls)
+        {
+            if (fail) throw std::runtime_error("subscriber copy");
+        }
+        void operator()(const mmx::string_view&, const mmx::string_view&) const { ++calls; }
+    };
+
+    bool fail = false;
+    int loaded = 0, removed = 0;
+    auto mgr = mmp::manager::create();
+    mgr->register_objloaded_callback("first", "test.type", observer(fail, loaded));
+    mgr->register_uninstall_callback("first", "test.type", [&](const auto&, const auto&) { ++removed; });
+    fail = true;
+    REQUIRE_THROWS_AS(mgr->register_uninstall_callback("second", "test.type",
+        [&](const auto&, const auto&) { ++removed; }), std::runtime_error);
+    fail = false;
+    REQUIRE(mgr->init_plugin("plug", good_plugin_init) == 0);
+    REQUIRE(mgr->unload("plug") == 0);
+    CHECK(loaded == 1);
+    CHECK(removed == 1);
 }
 
 TEST_CASE("manager - failed callback replacement preserves the previous subscriptions",
@@ -2117,6 +2243,70 @@ TEST_CASE("manager - allocation failures during a first load leave the ID reusab
         }
         REQUIRE(mgr->unload("plug") == 0);
     }
+}
+
+TEST_CASE("manager - idle scan of static plugins needs no snapshot", "[manager][pause]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("plug", plugin_a_two_objects_init) == 0);
+    REQUIRE(mgr->init_plugin("other", good_plugin_init) == 0);
+    auto& factory = test_factory::instance();
+    mmp::const_plugin_param_ptr retained;
+    mgr->foreach_all_object_parameter(factory, [&](const auto& plugin, const auto&) {
+        if (plugin->id() == "plug")
+            retained = plugin;
+    });
+    REQUIRE(retained != nullptr);
+    mmp::manager::errno_t result;
+    {
+        scoped_allocation_failure fail_first(0);
+        result = mgr->try_pause_idle();
+    }
+    CHECK(result == 0);
+    CHECK(g_alloc_counter == 0);
+
+    mmp::app_service_adapter app;
+    auto [object, ec] = mgr->create_object("pluginA.object.1", "plug", app, factory);
+    REQUIRE(ec == 0);
+    REQUIRE(object != nullptr);
+    object.reset();
+    REQUIRE(mgr->unload("plug") == 0);
+    CHECK(retained->status_ == mmp::plugin_status_t::loaded);
+    CHECK(retained->objects_.size() == 2);
+    REQUIRE(mgr->unload("other") == 0);
+}
+
+TEST_CASE("manager - creating from a loaded plugin survives unrelated growth and rollback",
+          "[manager][create][thread]")
+{
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin("fixed", good_plugin_init) == 0);
+
+    std::promise<void> ready;
+    auto started = ready.get_future();
+    auto worker = std::async(std::launch::async, [&] {
+        mmp::app_service_adapter app;
+        ready.set_value();
+        for (int i = 0; i < 12000; ++i) {
+            auto [object, ec] = mgr->create_object("test.object", "fixed", app,
+                                                    test_factory::instance());
+            if (ec || !object || mgr->unload("fixed") != MGEC__BUSY)
+                return false;
+        }
+        return true;
+    });
+    started.get();
+    // Grow both maps, including failed reservations, while the worker pins
+    // objects in an unrelated slot. Only this thread runs successful exits.
+    for (int i = 0; i < 256; ++i) {
+        auto id = std::to_string(i);
+        REQUIRE(mgr->init_plugin(id.c_str(), failing_plugin_init) == -123);
+        REQUIRE(mgr->init_plugin(id.c_str(), good_plugin_init) == 0);
+    }
+    for (int i = 0; i < 256; ++i)
+        REQUIRE(mgr->unload(std::to_string(i).c_str()) == 0);
+    REQUIRE(worker.get());
+    CHECK(mgr->unload("fixed") == 0);
 }
 
 TEST_CASE("manager - a busy unload needs no allocation", "[manager][unload]")

@@ -6,7 +6,9 @@
 #include "object_adapter.h"
 #include "ref_counter.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 
 #include <tuple>
@@ -235,14 +237,13 @@ namespace internal {
 
 	struct __object_instance
 	{
+		__object_instance(const mm::string& id, const mgpf_register_params_t& params)
+			: id_(id), cfunc_(params.create_func), dfunc_(params.destroy_func) {}
+
 		mm::string id_;
-		// Registration supplies non-null C callbacks. The instance pins
-		// their module for as long as either function can be invoked.
-		mgpf_create_func_ptr cfunc_ = nullptr;
-		mgpf_destroy_func_ptr dfunc_ = nullptr;
-		std::shared_ptr<mg::os::dynamic_library> dylib_;
+		mgpf_create_func_ptr cfunc_;
+		mgpf_destroy_func_ptr dfunc_;
 	};
-    typedef std::shared_ptr<__object_instance> __object_instance_ptr;
 
 	enum class plugin_status_t
 	{
@@ -274,14 +275,7 @@ namespace internal {
 		std::shared_ptr<plugin_parameter> copy() const
 		{
             auto p = std::make_shared<plugin_parameter>();
-            p->id_        = id_;
-            p->path_      = path_;
-            p->builddate_ = builddate_;
-            p->buildtime_ = buildtime_;
-            p->version_   = version_;
-            p->ifacelang_ = ifacelang_;
-            p->objects_   = objects_;
-            p->status_    = status_;
+            *p = *this;
             return p;
 		}
 
@@ -302,8 +296,15 @@ namespace internal {
 
 	struct __plugin_instance
 	{
-        typedef mm::string_view object_id_view_t;
-		typedef std::unordered_map<object_id_view_t, __object_instance_ptr > objects_t;
+		// All published copies of this registration share the same immutable
+		// object parameters. Use their identity only within this instance.
+		// The number is never converted back to a pointer: adapters may keep
+		// this table alive after the metadata has been destroyed.
+		static std::uintptr_t key(const object_parameter& parameter) noexcept
+		{
+			return reinterpret_cast<std::uintptr_t>(&parameter);
+		}
+		using objects_t = std::unordered_map<std::uintptr_t, __object_instance>;
 		
 		// New pins and the idle check run under the manager mutex. Only
 		// releases can race with that check, and they can only lower the
@@ -332,9 +333,14 @@ namespace internal {
 		mm::string id_;
 		std::atomic<std::size_t> active_objects_{0};
 		std::shared_ptr<mg::os::dynamic_library> dylib_;
-		std::function<mgpf_exit_func_t> exit_func_;
+		mgpf_exit_func_ptr exit_func_ = nullptr;
+		// All adapters for this instance use the same diagnostics sink.
+		// Keep one non-owning reference, never a strong cycle to the host.
+		std::weak_ptr<manager> owner_;
 
-        objects_t objects_;
+		// Entries are inserted during loading only and stay in place until
+		// this instance is destroyed, before its module is released.
+		objects_t objects_;
 	};
     typedef std::shared_ptr<__plugin_instance> __plugin_instance_ptr;
 
@@ -344,11 +350,6 @@ namespace internal {
 			const mm::string_view& _object_id)> uninstall_callback;
 		typedef uninstall_callback objloaded_callback;
 
-		std::function<void(const mm::string_view& _plugin_id,
-				const mm::string_view& _object_id)> loaded_func_;
-		std::function<void(const mm::string_view& _plugin_id,
-				const mm::string_view& _object_id)> destroy_func_;
-		
 		std::unordered_map<mm::string_view, objloaded_callback> objloaded_callbacks_;
 		std::unordered_map<mm::string_view, uninstall_callback> uninstall_callbacks_;
 	};
@@ -376,9 +377,8 @@ namespace internal {
 		typedef std::unordered_map<plugin_id_view_t,
 			__plugin_instance_ptr > plugin_instances_t;
 
-		//! @brief Creates the manager. The constructor is private because the
-		//! manager relies on shared ownership (weak_from_this) to release the
-		//! plugin references booked by create_object().
+		//! @brief Create a shared manager. Initialization rollback and
+		//! deferred diagnostics use weak references to this owner.
 		static std::shared_ptr<manager> create();
 
 		inline void set_log_callback(log_callback _fn);
@@ -435,19 +435,18 @@ namespace internal {
 		friend struct manager_test_access;
 #endif
 
-		//! @brief Private: use manager::create(). A stack instance would make
-		//! weak_from_this() empty and leak every plugin reference.
+		//! @brief Use manager::create() so weak_from_this() has an owner.
 		manager();
 
 		static integer_t __destroy_object(void* object, mgpf_destroy_func_ptr destroy,
-			const __plugin_instance_ptr& plugin, const std::weak_ptr<manager>& owner,
+			const __plugin_instance_ptr& plugin,
 			const mm::string& plugin_id, const mm::string& object_id);
 
 		inline errno_t __remove_plugin(const mm::string_view& _plugin_id);
 
 		//! @brief Publish a new plugin status under mtx_ (copy-on-write).
 		//! @pre The caller owns mtx_.
-		inline void __set_plugin_status_locked(const mm::string_view& _plugin_id,
+		static plugin_param_ptr __set_plugin_status_locked(plugin_param_ptr& slot,
 			plugin_status_t _status);
 
 		//! @brief Roll back the bookkeeping of a failed initialization. Runs
@@ -486,17 +485,23 @@ namespace internal {
 		//!        before the exit callback runs, so concurrent create, resume,
 		//!        pause and unload calls observe it.
 		//! @pre _locker owns mtx_; _inst is the entry stored in plugin_insts_
-		//!      under _id and the plugin is in the loaded state.
+		//!      under _id and slot is its loaded entry in plugin_params_.
 		//! @return true when the instance was idle and has been torn down. The
 		//!         lock is never held when this function returns.
 		inline bool __teardown_instance(std::unique_lock<std::mutex>& _locker,
 			const mm::string_view& _id, const __plugin_instance_ptr& _inst,
-			plugin_status_t _final_status);
+			plugin_param_ptr& slot, plugin_status_t _final_status);
+
+		struct object_selection
+		{
+			const_plugin_param_ptr version;
+			const object_parameter* parameter = nullptr; // owned by version
+		};
 
 		// Pin a loaded instance and the matching immutable object metadata.
 		// When a factory changes the selection, transfer the existing pin.
 		errno_t __pin_object(const plugin_id_view_t& plugin_id, const object_id_view_t& object_id,
-			__plugin_instance_ptr& plugin, const_object_param_ptr& parameter);
+			__plugin_instance_ptr& plugin, object_selection& selected);
 
 		template<typename... Args>
 		void __logf(mgpf_loglvl_e level, const char* format, Args... args)
@@ -615,14 +620,11 @@ namespace internal {
 				if (pit != plugin_params_.end())
 					_restore_objects->swap(pit->second->objects_);
 			}
-			auto piit = plugin_insts_.find(_plugin_id);
-			if (piit == plugin_insts_.end()) {
-				// static registration
-
+			if (plugin_insts_.find(_plugin_id) == plugin_insts_.end()) {
+				// Static registration.
 				auto pi = std::make_shared<__plugin_instance>();
 				pi->id_ = _plugin_id;
-				piit = plugin_insts_.insert(std::make_pair(pi->id_, pi)).first;
-
+				plugin_insts_.emplace(pi->id_, pi);
 			}
 		} while (0);
 
@@ -675,6 +677,7 @@ namespace internal {
                 return -1;
 			}
 			piit->second->exit_func_ = efunc;
+			piit->second->owner_ = weak_from_this();
 
             auto ppit = plugin_params_.find(_plugin_id);
             if (ppit == plugin_params_.end()) {
@@ -691,6 +694,13 @@ namespace internal {
 				notifications = ppit->second;
 				publishing = notifications->copy();
 				ppit->second = publishing;
+				// No subscriber can observe a partial notification pass. Commit
+				// under the same lock as the empty-table check.
+				if (user_handles_.empty()) {
+					publishing->status_ = plugin_status_t::loaded;
+					errorCleanup.cancel();
+					return 0;
+				}
 				break;
 			}
 			
@@ -863,8 +873,7 @@ namespace internal {
         plugin_parameter::objects_t restore_objects;
         // Claim the resume before releasing the lock: concurrent resume, pause,
         // unload and create_object now observe `loading` (busy / rejected).
-        __set_plugin_status_locked(_id, plugin_status_t::loading);
-        auto params = pit->second;
+        auto params = __set_plugin_status_locked(pit->second, plugin_status_t::loading);
         locker.unlock();
 
         return __resume_claimed(params, restore_objects);
@@ -924,7 +933,7 @@ namespace internal {
                 return (MGEC__BUSY);
             }
 
-            plugin_insts_.insert(std::make_pair(pi->id_, pi));
+            plugin_insts_.emplace(pi->id_, pi);
         }
 
         auto pluginInstCleanup = mg::util::scope_cleanup__create([&]
@@ -951,7 +960,7 @@ namespace internal {
 	
 	inline bool manager::__teardown_instance(std::unique_lock<std::mutex>& _locker,
 		const mm::string_view& _id, const __plugin_instance_ptr& _inst,
-		plugin_status_t _final_status)
+		plugin_param_ptr& slot, plugin_status_t _final_status)
 	{
 		// The idle decision and the create gate share one lock acquisition:
 		// create_object_ptr checks the status and increments the ref count
@@ -965,14 +974,14 @@ namespace internal {
 		// Close the create gate for the whole teardown: pausing blocks
 		// create/resume/unload until the final state is published; unloading
 		// keeps blocking create/resume/unload until the unload completes.
-		__set_plugin_status_locked(_id,
+		auto transition = __set_plugin_status_locked(slot,
 			_final_status == plugin_status_t::paused
 				? plugin_status_t::pausing
 				: plugin_status_t::unloading);
 
 		// Move the exit function out first: the instance destructor must not
 		// invoke it a second time when the last reference goes away.
-		std::function<mgpf_exit_func_t> exit_func = std::move(_inst->exit_func_);
+		auto exit_func = std::exchange(_inst->exit_func_, nullptr);
 
 		_locker.unlock();
 
@@ -1002,10 +1011,10 @@ namespace internal {
 		if (iit != plugin_insts_.end() && iit->second == _inst)
 			plugin_insts_.erase(iit);
 
-		// Unloading was published before exit and remains in effect until
-		// removal. Only a pause needs another version of the parameters.
-		if (_final_status == plugin_status_t::paused)
-			__set_plugin_status_locked(_id, _final_status);
+		// The pausing copy has never been visible to enumeration. Publish
+		// that exact version without allocating after the exit callback.
+		if (transition->status_ == plugin_status_t::pausing)
+			transition->status_ = plugin_status_t::paused;
 		_locker.unlock();
 		return true;
 	}
@@ -1013,12 +1022,15 @@ namespace internal {
 	inline manager::errno_t manager::try_pause_idle()
 	{
         std::unique_lock<std::mutex> locker(mtx_);
-        if (plugin_insts_.empty())
+        // A static-only manager has no pausable instances. Skip the
+        // snapshot, but preserve its order and lifetimes for mixed hosts.
+        if (std::none_of(plugin_insts_.begin(), plugin_insts_.end(),
+                [](const auto& entry) { return entry.second && entry.second->dylib_; }))
             return 0;
         auto instances = plugin_insts_;
         locker.unlock();
         for (auto& it : instances) {
-			if (!it.second->dylib_) {
+			if (!it.second || !it.second->dylib_) {
                 // static inline plugin
 				continue;
 			}
@@ -1038,7 +1050,7 @@ namespace internal {
 
 			// The helper leaves the lock released in both the idle and the
 			// busy case.
-			__teardown_instance(locker, it.first, it.second,
+			__teardown_instance(locker, it.first, it.second, pit->second,
 				plugin_status_t::paused);
         }
 		return 0;
@@ -1057,8 +1069,10 @@ namespace internal {
         if (status != plugin_status_t::loaded)
             return (MGEC__BUSY);   // loading / pausing / unloading
 
-        auto it = plugin_insts_.find(_id);
-        if (it == plugin_insts_.end())
+        // Both checks must refer to the same registration, even if reading
+        // the caller's ID has side effects.
+        auto it = plugin_insts_.find(pit->first);
+        if (it == plugin_insts_.end() || !it->second)
             return 0;
         auto pi = it->second;
 
@@ -1067,7 +1081,7 @@ namespace internal {
             return 0;
         }
 		
-		if (!__teardown_instance(locker, pi->id_, pi, plugin_status_t::paused))
+		if (!__teardown_instance(locker, pi->id_, pi, pit->second, plugin_status_t::paused))
 			return (MGEC__BUSY);
 		return 0;
 	}
@@ -1120,7 +1134,7 @@ namespace internal {
 
 	inline manager::errno_t manager::__pin_object(const plugin_id_view_t& plugin_id,
 		const object_id_view_t& object_id, __plugin_instance_ptr& plugin,
-		const_object_param_ptr& parameter)
+		object_selection& selected)
 	{
 		std::unique_lock<std::mutex> locker(mtx_);
 		auto missing = [&](errno_t code = -1) {
@@ -1129,11 +1143,21 @@ namespace internal {
 			__warn_ids("The plugin(%s) object(%s) was not found", plugin_id, object_id);
 			return code;
 		};
+		// A one-entry table needs only the byte comparison. Keep the map's
+		// normal lookup for user storage with observable data accessors.
+		auto find_plugin = [](const auto& table, const plugin_id_view_t& id) {
+			if (table.size() == 1 && id.storage_type() != mm::string_storage_t::user) {
+				auto only = table.begin();
+				if (only->first.storage_type() != mm::string_storage_t::user)
+					return only->first == id ? only : table.end();
+			}
+			return table.find(id);
+		};
 		bool resumed = false;
 		for (;;) {
 			const bool observable = object_id.storage_type() == mm::string_storage_t::user ||
 				plugin_id.storage_type() == mm::string_storage_t::user;
-			auto pit = plugin_params_.find(plugin_id);
+			auto pit = find_plugin(plugin_params_, plugin_id);
 			if (pit == plugin_params_.end() || !pit->second)
 				return missing();
 
@@ -1164,7 +1188,7 @@ namespace internal {
 
 			// Use the table's stable key. A user data accessor can rebind the
 			// caller's view even while the preceding lookup is completing.
-			auto it = plugin_insts_.find(pit->first);
+			auto it = find_plugin(plugin_insts_, pit->first);
 			if (it == plugin_insts_.end() || !it->second) {
 				locker.unlock();
 				__logf(mgpf_loglvl_warning, "The plugin(%s) was not found",
@@ -1173,15 +1197,28 @@ namespace internal {
 			}
 
 			// A reentrant selection must still match the type already checked.
-			if (parameter && parameter->app_type_ != entry->second->app_type_)
+			if (selected.parameter && selected.parameter->app_type_ != entry->second->app_type_)
 				return missing();
-			if (plugin != it->second) {
-				++it->second->active_objects_;
-				if (plugin)
-					plugin->release_object();
-				plugin = it->second;
+			// Reserve the instance under the lifecycle lock. While pinned, its
+			// loaded slots cannot be replaced or erased. Rehashing other keys
+			// preserves references to the mapped values, but not iterators.
+			const auto& instance = it->second;
+			const bool transfer = plugin != instance;
+			if (transfer)
+				++instance->active_objects_;
+			const auto* parameter = entry->second.get();
+			locker.unlock();
+
+			// These shared_ptr copies cannot throw. Finish taking ownership
+			// before a previous plugin can be released or any user code runs.
+			selected.version = params;
+			selected.parameter = parameter;
+			if (transfer) {
+				auto previous = std::move(plugin);
+				plugin = instance;
+				if (previous)
+					previous->release_object();
 			}
-			parameter = entry->second;
 			return 0;
 		}
 	}
@@ -1195,15 +1232,15 @@ namespace internal {
 	{
 		_object = nullptr;
 		__plugin_instance_ptr pluinst;
-		const_object_param_ptr objparam;
-		auto ec = __pin_object(_plugin_id, _object_id, pluinst, objparam);
+		object_selection selected;
+		auto ec = __pin_object(_plugin_id, _object_id, pluinst, selected);
 		if (ec)
 			return ec;
 		auto decrementCleanup = megopp::util::scope_cleanup__create([&] {
 			pluinst->release_object();
 		});
 
-		if (_adapter.app_type() != objparam->app_type_)
+		if (_adapter.app_type() != selected.parameter->app_type_)
 		{
 			__log(mgpf_loglvl_warning, "The requested application type is inconsistent");
 			return -1;
@@ -1212,17 +1249,31 @@ namespace internal {
 		// The virtual call may have rebound either view. A successful pin
 		// prevents teardown and registration is closed while loaded, so the
 		// selected instance's table can be read without the manager lock.
-		if ((_plugin_id != pluinst->id_ || _object_id != objparam->id_) &&
-			__pin_object(_plugin_id, _object_id, pluinst, objparam) != 0)
-			return -1;
+		// Either user accessor can rebind the other view. Remember this
+		// before the comparisons, even if the new view uses plain storage.
+		bool recheck = _plugin_id.storage_type() == mm::string_storage_t::user ||
+			_object_id.storage_type() == mm::string_storage_t::user;
+		if (_plugin_id != pluinst->id_ || _object_id != selected.parameter->id_) {
+			if (__pin_object(_plugin_id, _object_id, pluinst, selected) != 0)
+				return -1;
+			recheck = true;
+		}
 
 		const auto& objects = pluinst->objects_;
-		auto it = objects.find(_object_id);
-		if (it == objects.end() || !it->second) {
+		auto parameter = selected.parameter;
+		if (recheck) {
+			const auto& params = selected.version->objects_;
+			auto match = params.find(_object_id);
+			parameter = match == params.end() ? nullptr : match->second.get();
+			if (parameter && parameter->app_type_ != selected.parameter->app_type_)
+				parameter = nullptr;
+		}
+		auto it = parameter ? objects.find(__plugin_instance::key(*parameter)) : objects.end();
+		if (it == objects.end()) {
 			__warn_ids("The plugin(%s) object(%s) was not found", _plugin_id, _object_id);
 			return -1;
 		}
-		const auto& objinst = it->second;
+		const auto* objinst = &it->second;
 
 		mgpf_obj_params_t object_params;
 
@@ -1279,24 +1330,25 @@ namespace internal {
 		// The callback can outlive the manager and the caller's buffers.
 		// Reuse immutable IDs only when they still match after all callbacks.
 		// User storage may have observable accessors and lifetime hooks.
-		std::function<mgpf_destroy_func_t> destroy_catch_func;
-		if (_plugin_id.storage_type() != mm::string_storage_t::user &&
-			_object_id.storage_type() != mm::string_storage_t::user &&
-			pluinst->id_.storage_type() != mm::string_storage_t::user &&
-			_plugin_id == pluinst->id_ && _object_id == objinst->id_) {
-			destroy_catch_func = [pluinst, objinst, owner = weak_from_this()](void* p) {
-				return __destroy_object(p, objinst->dfunc_, pluinst, owner,
-					pluinst->id_, objinst->id_);
-			};
-		}
-		else {
-			destroy_catch_func = [destroy = objinst->dfunc_, pluinst, owner = weak_from_this(),
+		auto make_destroy = [&]() -> std::function<mgpf_destroy_func_t> {
+			if (_plugin_id.storage_type() != mm::string_storage_t::user &&
+				_object_id.storage_type() != mm::string_storage_t::user &&
+				pluinst->id_.storage_type() != mm::string_storage_t::user &&
+				_plugin_id == pluinst->id_ && _object_id == objinst->id_) {
+				// The captured plugin owns the immutable entry, including its ID.
+				return [pluinst, objinst](void* p) {
+					return __destroy_object(p, objinst->dfunc_, pluinst,
+						pluinst->id_, objinst->id_);
+				};
+			}
+			return [destroy = objinst->dfunc_, pluinst,
 				plugin_id = _plugin_id.to_string(), object_id = _object_id.to_string()](void* p) {
-				return __destroy_object(p, destroy, pluinst, owner, plugin_id, object_id);
+				return __destroy_object(p, destroy, pluinst, plugin_id, object_id);
 			};
-		}
+		};
 
-		_object = (_adapter.create_adapt(object, destroy_catch_func));
+		auto destroy_catch_func = make_destroy();
+		_object = _adapter.create_adapt(object, destroy_catch_func);
 		if (!_object) {
 			// The adapter factory failed: report an error and let the cleanup
 			// guards release the plugin object and the plugin reference.
@@ -1437,7 +1489,7 @@ namespace internal {
 	}
 
 	inline manager::integer_t manager::__destroy_object(void* object, mgpf_destroy_func_ptr destroy,
-		const __plugin_instance_ptr& plugin, const std::weak_ptr<manager>& owner,
+		const __plugin_instance_ptr& plugin,
 		const mm::string& plugin_id, const mm::string& object_id)
 	{
 		MEGOPP_UTIL__ON_SCOPE_CLEANUP([&]
@@ -1450,7 +1502,7 @@ namespace internal {
 		}
 		catch (...) {
 			// Plugin-module exception: never inspect what()/typeid here.
-			if (auto m = owner.lock()) {
+			if (auto m = plugin->owner_.lock()) {
 				try {
 					m->__logf(mgpf_loglvl_error,
 						"Plugin destroy callback threw an exception; plugin(%s) object(%s)",
@@ -1463,29 +1515,28 @@ namespace internal {
 		}
 	}
 
-	inline void manager::__set_plugin_status_locked(const mm::string_view& _plugin_id,
+	inline plugin_param_ptr manager::__set_plugin_status_locked(plugin_param_ptr& slot,
 		plugin_status_t _status)
 	{
-		auto pit = plugin_params_.find(_plugin_id);
-		if (pit == plugin_params_.end())
-			return;
-
-		auto pp = pit->second->copy();
+		auto pp = slot->copy();
 		pp->status_ = _status;
-		pit->second = pp;
+		slot = pp;
+		return pp;
 	}
 
 	inline void manager::__notify_uninstall(const mm::string_view& _plugin_id,
 		const plugin_parameter::objects_t& _objects)
 	{
 		for (auto& o : _objects) {
-			auto objparam = o.second;
+			const auto& objparam = o.second;
 			if (!objparam)
 				continue;
 
 			__user_handle_ptr uh;
 			{
 				std::lock_guard<std::mutex> uh_locker(mtx_);
+				if (user_handles_.empty())
+					return;
 				auto hit = user_handles_.find(objparam->app_type_);
 				if (hit != user_handles_.end())
 					uh = hit->second;
@@ -1514,7 +1565,7 @@ namespace internal {
 	inline void manager::__abort_plugin(const mm::string_view& _plugin_id,
 		plugin_parameter::objects_t* _restore_objects)
 	{
-		std::function<mgpf_exit_func_t> exit_func;
+		mgpf_exit_func_ptr exit_func = nullptr;
 		plugin_param_ptr loading;
 
 		{
@@ -1532,7 +1583,7 @@ namespace internal {
 			// it; the staging object parameters live in plugin_params_.
 			auto iit = plugin_insts_.find(_plugin_id);
 			if (iit != plugin_insts_.end()) {
-				exit_func = std::move(iit->second->exit_func_);
+				exit_func = std::exchange(iit->second->exit_func_, nullptr);
 				plugin_insts_.erase(iit);
 			}
 		}
@@ -1597,28 +1648,20 @@ namespace internal {
 		// teardown and callbacks without copying the table on every retry.
 		const_plugin_param_ptr pluparam = pit->second;
 
-		if (status == plugin_status_t::loaded) {
-			auto iit = plugin_insts_.find(_id);
-			if (iit != plugin_insts_.end() && iit->second) {
-				// Unified teardown: publishes `unloading` before the exit
-				// callback runs and leaves it `unloading` on return.
-				if (!__teardown_instance(locker, _id, iit->second,
-						plugin_status_t::unloading))
-					return (MGEC__BUSY);
-				// locker is unlocked here.
-			}
-			else {
-				// Defensive: no instance left, keep the unload committed.
-				if (iit != plugin_insts_.end())
-					plugin_insts_.erase(iit);
-				__set_plugin_status_locked(_id, plugin_status_t::unloading);
-				locker.unlock();
-			}
+		// Match the reservation checked above, not a second reading of
+		// caller-owned bytes. A pin must always prevent its own removal.
+		auto iit = status == plugin_status_t::loaded
+			? plugin_insts_.find(pit->first) : plugin_insts_.end();
+		if (iit != plugin_insts_.end() && iit->second) {
+			if (!__teardown_instance(locker, _id, iit->second, pit->second,
+					plugin_status_t::unloading))
+				return (MGEC__BUSY);
 		}
 		else {
-			// Paused: the exit callback already ran when the instance was torn
-			// down; remove the registration without running it again.
-			__set_plugin_status_locked(_id, plugin_status_t::unloading);
+			// Paused or already missing its instance. Never run exit twice.
+			if (iit != plugin_insts_.end())
+				plugin_insts_.erase(iit);
+			__set_plugin_status_locked(pit->second, plugin_status_t::unloading);
 			locker.unlock();
 		}
 
@@ -1823,13 +1866,7 @@ namespace internal {
 			objparam->id_ = _object_id.to_string();
 			objparam->app_type_ = std::move(app_type);
 
-			auto objinst = std::make_shared<__object_instance>();
-			objinst->id_ = objparam->id_;
-			objinst->cfunc_ = _params->create_func;
-			objinst->dfunc_ = _params->destroy_func;
-			objinst->dylib_ = instance.dylib_;
-
-			// Both keys borrow from their own entry. If the second insertion
+			// The metadata owns the ID and supplies the instance key. If insertion
 			// fails, the plugin can retry the same id during this init.
 			auto inserted = params.objects_.try_emplace(objparam->id_, objparam);
 			if (!inserted.second)
@@ -1837,7 +1874,7 @@ namespace internal {
 			auto rollback = mg::util::scope_cleanup__create([&] {
 				params.objects_.erase(inserted.first);
 			});
-			if (!instance.objects_.try_emplace(objinst->id_, objinst).second)
+			if (!instance.objects_.try_emplace(__plugin_instance::key(*objparam), objparam->id_, *_params).second)
 				return (MGEC__EXIST);
 			rollback.cancel();
 		}

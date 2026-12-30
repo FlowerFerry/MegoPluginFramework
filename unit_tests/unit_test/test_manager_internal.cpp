@@ -149,6 +149,69 @@ TEST_CASE("manager - changing the requested plugin during object lookup rejects 
     CHECK(mgr->unload("plug") == 0);
 }
 
+TEST_CASE("manager - changing id storage during factory reselection resolves the final object",
+          "[manager][create][callback]")
+{
+    static const char alternate[] = "object.with.an.externally.stored.identifier";
+    static const char plugin_name[] = "plugin.with.an.externally.stored.identifier";
+    static int creates;
+    creates = 0;
+    auto init = [](const mgpf_init_params_t* p, mmint_t, mgpf_exit_func_ptr* out) {
+        mgpf_register_params_t reg{(const MemeByte_t*)"c.type", 6,
+            [](mgpf_obj_params_t*, mmint_t) -> void* { ++creates; return nullptr; },
+            [](void*) -> MemeInteger_t { return 0; }};
+        *out = []() -> MemeInteger_t { return 0; };
+        auto add = [&](const char* id, mmint_t size) {
+            return p->register_object(p->manage_services->manage, (const MemeByte_t*)id,
+                                      size, &reg, sizeof(reg));
+        };
+        auto ec = add("one", 3);
+        return ec ? ec : add(alternate, sizeof(alternate) - 1);
+    };
+    struct changing_factory : c_factory
+    {
+        mutable std::function<void()> first;
+        mm::string app_type() const override {
+            if (auto fn = std::exchange(first, nullptr))
+                fn();
+            return "c.type";
+        }
+    } factory;
+    auto mgr = mmp::manager::create();
+    REQUIRE(mgr->init_plugin(plugin_name, init) == 0);
+    read_event plugin_read, object_read;
+    mm::string_view plugin(plugin_name);
+    mm::string_view object("one");
+    bool same_bytes = false;
+    SECTION("a plugin accessor changes the object again after reselection")
+    {
+        plugin = mm::string_view(plugin_read.observe(plugin_name));
+        factory.first = [&] {
+            object = mm::string_view(object_read.observe(alternate));
+            // The next plugin lookup follows the lookup of the alternate object.
+            object_read.next = [&] {
+                plugin_read.next = [&] { object = mm::string_view("missing"); };
+            };
+        };
+    }
+    SECTION("the factory changes only the storage of the same object id")
+    {
+        same_bytes = true;
+        object = mm::string_view(alternate);
+        factory.first = [&] { object = mm::string_view(object_read.observe(alternate)); };
+    }
+    mmp::app_service_adapter app;
+    mmp::iplugin* result = nullptr;
+    auto rc = mgr->create_object_ptr(object, plugin, app, factory, result);
+    if (object_read.failure) std::rethrow_exception(object_read.failure);
+    if (plugin_read.failure) std::rethrow_exception(plugin_read.failure);
+    REQUIRE(object == (same_bytes ? alternate : "missing"));
+    CHECK(rc == -1); // the probe's create function always returns null
+    CHECK(result == nullptr);
+    CHECK(creates == (same_bytes ? 1 : 0));
+    CHECK(mgr->unload(plugin_name) == 0);
+}
+
 TEST_CASE("app_service_adapter - the C service table preserves byte spans and the caller's context",
           "[manager][app_service][internal]")
 {
@@ -401,12 +464,16 @@ TEST_CASE("manager - late lifecycle updates do not recreate removed registration
     SECTION("registration withdrawn while exiting")
     {
         REQUIRE(mgr->load_by_path("plug", MGPF_TEST_C_PLUGIN_PATH) == 0);
+        // Bridge this test's captured state into the plugin's C exit callback.
+        static thread_local std::function<mgpf_exit_func_t> on_exit;
+        auto clear = megopp::util::scope_cleanup__create([] { on_exit = nullptr; });
         access_probe::edit(*mgr, [&](auto&, auto& instances) {
             auto& exit = instances.at("plug")->exit_func_;
-            exit = [&, original = exit] {
+            on_exit = [&, original = exit] {
                 forget();
                 return original();
             };
+            exit = [] { return on_exit(); };
         });
         REQUIRE(mgr->unload("plug") == 0);
     }
